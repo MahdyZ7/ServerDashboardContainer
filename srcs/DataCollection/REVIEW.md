@@ -385,6 +385,30 @@ remount, and a `boot_id` change across two runs in `rates.py`.
 Prerequisite (admin decision): which hosts are physical, which use hardware
 RAID and which controller. Ship 3.1 first; it needs no host changes.
 
+**Status 2026-10-15: part A (3.1, 3.7) implemented, verified on RHEL 9.8 (local),
+KSRC2 (RHEL 6.6) and KSRC4 (RHEL 7.9).** All new output is additive (`md=`,
+`hwdisk=`, `fserr=`, `temp=` records and `ecc_*` / `cpu_throttle_events` keys),
+so the format stays 3 and the previous parser ignores it; the parser was changed
+before the script. Records instead of extending `blk=`: diskstats has no
+removable flag and changing its field count would break older parsers. Notes from
+the live hosts:
+
+- **KSRC2 md126 (Intel RST RAID1) is degraded**: `[2/1] [_U]`, only sdf is in
+  the array; sde (ST2000DM001-1CH1) is present and running but not a member.
+- IMSM containers (md0 / md127, no level) are skipped; arrays report
+  `array_state` clean / active, so degraded is read from `md/degraded`.
+- `ioerr_cnt` is not a health signal: healthy disks show thousands (local ~2.6 k,
+  KSRC4 ~196 k) and every disk on a host has about the same value, so it is stored
+  with its growth (`ioerr_delta`) but not alerted on until a baseline exists.
+- Card readers report `removable=1` and are skipped; optical drives by name.
+- RHEL 6 (2.6.32) has no ext4 `errors_count` and its hwmon chip has no name
+  (shown by `hwmonN`); KSRC4 has EDAC (0 / 0); the local host and KSRC2 do not.
+- Thresholds live in `utils/insights.py` with the other rule constants
+  (`TEMP_MARGIN_C` = 10 °C below the sensor's own crit / max limit), not in
+  `PERFORMANCE_THRESHOLDS`: the limit comes from each sensor.
+- No UI yet: the rows are at `/api/servers/<name>/raid|disks|fs-errors|temperatures`
+  and the issues in Needs attention; the per-disk table (3.6) comes with SMART.
+
 ## Phase 4 — Better per-user accounting
 
 | Task | Finding | Change |

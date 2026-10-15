@@ -34,6 +34,10 @@ ZOMBIE_INFO = 100
 RECENT_REBOOT_SECONDS = 24 * 3600
 # Server clock vs the collector's; builds, license checkouts and NFS need agreement
 CLOCK_SKEW_WARNING = 60
+# Degrees C below a sensor's own critical (or max) limit that count as running hot
+TEMP_MARGIN_C = 10
+# Disk states that mean the device is working (SCSI/SATA "running", NVMe "live")
+DISK_OK_STATES = {"running", "live"}
 
 _SIZE_UNITS = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
 
@@ -81,6 +85,10 @@ def build_attention_items(
     network_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     services_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     collection_errors: Optional[Dict[str, str]] = None,
+    raid_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    disk_states_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    fs_errors_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    temperatures_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Produce a ranked list of issues, each with a concrete next step.
@@ -89,7 +97,7 @@ def build_attention_items(
     disk_growth     server -> disk growth in percentage points per day (14-day trend)
     users_by_server server -> top_users rows
     thresholds      PERFORMANCE_THRESHOLDS from flask_config
-    *_by_server     latest per-mount / per-device / per-interface rows (optional);
+    *_by_server     latest per-mount / per-device / per-interface / hardware rows (optional);
                     with mounts, fill levels are judged per mount, not on the total
     """
     items: List[Dict[str, Any]] = []
@@ -249,6 +257,12 @@ def build_attention_items(
                     "Check the cable, switch port and NIC (ethtool -S) for faults.",
                     interface=nic["interface"], errors=errors)
 
+        _hardware_items(add, name, s,
+                        (raid_by_server or {}).get(name, []),
+                        (disk_states_by_server or {}).get(name, []),
+                        (fs_errors_by_server or {}).get(name, []),
+                        (temperatures_by_server or {}).get(name, []))
+
         # Memory pressure
         ram = _num(s.get("ram_percentage"))
         if ram >= thresholds["memory_warning"]:
@@ -353,6 +367,103 @@ def _mount_state_items(add, server: str, m: Dict[str, Any]) -> int:
             mount_point=mount, read_only=True)
         return 1
     return 0
+
+
+def _hardware_items(add, server: str, s: Dict[str, Any], raids: List[Dict[str, Any]],
+                    disks: List[Dict[str, Any]], fs_errors: List[Dict[str, Any]],
+                    temps: List[Dict[str, Any]]) -> None:
+    """Software RAID, disk, filesystem-error, memory-error and temperature items."""
+    for md in raids:
+        array = md["array_name"]
+        missing = int(_num(md.get("degraded")))
+        failed = int(_num(md.get("failed")))
+        disks_total = int(_num(md.get("raid_disks")))
+        action = md.get("sync_action") or "idle"
+        progress = (f" {action.capitalize()} is {_num(md['sync_percent']):.0f}% done."
+                    if action != "idle" and md.get("sync_percent") is not None else "")
+        if missing or failed or md.get("state") in ("inactive", "broken", "readonly"):
+            if missing:
+                what = f"is running on {disks_total - missing} of {disks_total} disks"
+            elif failed:
+                what = f"has {failed} failed disk{'s' if failed > 1 else ''}"
+            else:
+                what = f"is {md.get('state')}"
+            spares = {"raid1": disks_total - 1, "raid4": 1, "raid5": 1, "raid6": 2, "raid10": 1}.get(md.get("level"))
+            if not (missing or failed):
+                risk = "."
+            elif spares is not None and missing + failed >= spares:
+                risk = "; one more disk failure loses its data."
+            else:
+                risk = "; it has less redundancy than designed."
+            add("critical", "hardware", server, f"{server} RAID {array} is degraded",
+                f"{array} ({md.get('level')}) {what}{risk}{progress}",
+                "Check cat /proc/mdstat and mdadm --detail /dev/" + array + "; test the missing disk "
+                "(smartctl -a) and replace it, then add the new one with mdadm --add (for Intel RST "
+                "arrays, add it to the container).",
+                array=array, degraded=missing, failed=failed)
+        elif action in ("resync", "recover", "reshape"):
+            add("info", "hardware", server, f"{server} RAID {array} is rebuilding",
+                f"{array} ({md.get('level')}) is running a {action}.{progress} Disk I/O is slower until it ends.",
+                "No action needed unless it stalls; watch cat /proc/mdstat.",
+                array=array, sync_action=action)
+
+    for d in disks:
+        state = d.get("state")
+        if state and state not in DISK_OK_STATES:
+            add("critical", "hardware", server, f"{server} disk {d['device']} is {state}",
+                f"The kernel marked {d['device']} ({d.get('model') or 'unknown model'}) {state}; "
+                "I/O to it fails.",
+                "Check dmesg for the reset/timeout messages and the disk's SMART status; "
+                "replace the disk or reseat its cable.",
+                device=d["device"], state=state)
+
+    for fs in fs_errors:
+        count = int(_num(fs.get("errors_count")))
+        if count:
+            last = fs.get("last_error_at")
+            add("warning", "hardware", server, f"{server} filesystem {fs.get('name') or fs['device']} has recorded errors",
+                f"ext4 has logged {count} error{'s' if count > 1 else ''} on {fs['device']}"
+                + (f", most recently {last:%Y-%m-%d %H:%M}." if isinstance(last, datetime) else "."),
+                "Check dmesg for EXT4-fs errors and run e2fsck on the unmounted filesystem at the next "
+                "maintenance window.",
+                device=fs["device"], errors_count=count)
+
+    uncorrected = _num(s.get("ecc_uncorrected"))
+    corrected_new = _num(s.get("ecc_corrected_delta"))
+    if uncorrected > 0:
+        add("critical", "hardware", server, f"{server} has uncorrectable memory errors",
+            f"{uncorrected:.0f} uncorrectable ECC error{'s' if uncorrected > 1 else ''} since boot; "
+            "processes may have crashed or computed wrong results.",
+            "Find the failing DIMM (edac-util -v or the BMC event log) and replace it.",
+            ecc_uncorrected=uncorrected)
+    elif corrected_new > 0:
+        add("warning", "hardware", server, f"{server} memory is reporting corrected errors",
+            f"{corrected_new:.0f} new corrected ECC error{'s' if corrected_new > 1 else ''} since the "
+            f"previous run ({_num(s.get('ecc_corrected')):.0f} since boot). A DIMM that keeps "
+            "correcting errors often fails later.",
+            "Identify the DIMM (edac-util -v or the BMC event log) and plan a replacement.",
+            ecc_corrected_delta=corrected_new)
+
+    throttled = _num(s.get("cpu_throttle_delta"))
+    if throttled > 0:
+        add("info", "hardware", server, f"{server} CPUs are being thermally throttled",
+            f"{throttled:.0f} throttle events since the previous run (counted per logical CPU); "
+            "jobs run slower while it lasts.",
+            "Check fans, airflow and dust; compare with the temperatures in Server Details.",
+            cpu_throttle_delta=throttled)
+
+    for t in temps:
+        temp, limit = t.get("temp_c"), t.get("limit_c")
+        if temp is None or not limit:
+            continue
+        temp, limit = _num(temp), _num(limit)
+        if temp >= limit - TEMP_MARGIN_C:
+            label = " ".join(x for x in (t.get("chip"), t.get("sensor")) if x) or t["sensor_id"]
+            add("critical" if temp >= limit else "warning", "hardware", server,
+                f"{server} {label} is at {temp:.0f} °C",
+                f"Limit {limit:.0f} °C; hardware throttles or shuts down near it.",
+                "Check fans, airflow and the room temperature.",
+                sensor=label, temp_c=temp, limit_c=limit)
 
 
 def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:

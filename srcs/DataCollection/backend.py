@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 import time
 from datetime import datetime
 from parsers import DISK_NOT_COLLECTED, ParseError, parse_monitoring_data, parse_top_users
-from rates import DISK_COUNTERS, NETWORK_COUNTERS, disk_rates, network_rates
+from rates import DISK_COUNTERS, NETWORK_COUNTERS, counter_deltas, disk_rates, network_rates
 from license_parser import match_server, parse_license_report
 
 RED = "\033[0;31m"
@@ -33,7 +33,8 @@ HISTORY_MIN_IO_BPS: int = 1024 * 1024  # 1 MiB/s
 RETENTION_TABLES = ["server_metrics", "top_users", "top_users_history",
                     "server_filesystems", "server_disk_io", "server_network",
                     "license_snapshots", "license_usage_history", "license_checkouts",
-                    "server_services", "server_sessions", "server_mount_checks"]
+                    "server_services", "server_sessions", "server_mount_checks",
+                    "server_md_arrays", "server_disk_state", "server_fs_errors", "server_temperatures"]
 # Services whose state is checked on every server (space separated)
 MONITORED_SERVICES: str = os.getenv("MONITORED_SERVICES", "sshd crond")
 # Filesystems that must be mounted on every server, by mount point or export name
@@ -165,6 +166,11 @@ def init_db():
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS uptime_seconds BIGINT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS script_seconds INT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS clock_skew_seconds INT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS ecc_corrected BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS ecc_uncorrected BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS cpu_throttle_events BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS ecc_corrected_delta BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS cpu_throttle_delta BIGINT",
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS state VARCHAR(16)",
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS read_only BOOLEAN",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS io_read_bytes BIGINT DEFAULT 0",
@@ -301,6 +307,61 @@ def init_db():
 			last_success_at TIMESTAMP,
 			last_error TEXT
 		)""",
+        # Hardware health readable without root: software RAID, disk state, ext4
+        # error counts and the hottest sensor per hwmon chip, one set per run
+        """
+		CREATE TABLE IF NOT EXISTS server_md_arrays (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			array_name VARCHAR(64),
+			level VARCHAR(16),
+			state VARCHAR(32),
+			raid_disks INT,
+			degraded INT,
+			failed INT,
+			sync_action VARCHAR(16),
+			sync_percent NUMERIC(5,1)
+		)""",
+        # ioerr_count also counts benign failed commands since boot; ioerr_delta is its growth since the previous run
+        """
+		CREATE TABLE IF NOT EXISTS server_disk_state (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			device VARCHAR(64),
+			model VARCHAR(255),
+			state VARCHAR(32),
+			ioerr_count BIGINT,
+			iotimeout_count BIGINT,
+			ioerr_delta BIGINT
+		)""",
+        """
+		CREATE TABLE IF NOT EXISTS server_fs_errors (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			device VARCHAR(64),
+			name VARCHAR(255),
+			errors_count INT,
+			first_error_at TIMESTAMP,
+			last_error_at TIMESTAMP
+		)""",
+        """
+		CREATE TABLE IF NOT EXISTS server_temperatures (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			sensor_id VARCHAR(32),
+			chip VARCHAR(64),
+			sensor VARCHAR(64),
+			temp_c NUMERIC(5,1),
+			limit_c NUMERIC(5,1)
+		)""",
+        "CREATE INDEX IF NOT EXISTS idx_server_md_arrays_server_time ON server_md_arrays (server_name, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_server_disk_state_device_time ON server_disk_state (server_name, device, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_server_fs_errors_server_time ON server_fs_errors (server_name, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_server_temperatures_server_time ON server_temperatures (server_name, timestamp)",
     ]
 
     # License pools are queried once (not per compute server). A failed query
@@ -558,7 +619,8 @@ def store_metrics(metrics: Dict):
 		cpu_iowait_percent, cpu_steal_percent, ram_available_mb, net_interface,
 		procs_running, procs_blocked, procs_zombie, psi_cpu_some_avg60, psi_memory_some_avg60,
 		psi_memory_full_avg60, psi_io_some_avg60, psi_io_full_avg60,
-		boot_id, uptime_seconds, script_seconds, clock_skew_seconds
+		boot_id, uptime_seconds, script_seconds, clock_skew_seconds,
+		ecc_corrected, ecc_uncorrected, cpu_throttle_events, ecc_corrected_delta, cpu_throttle_delta
 	) VALUES (
 		%(server_name)s, %(architecture)s, %(operating_system)s, %(physical_cpus)s, %(virtual_cpus)s,
 		%(ram_used)s, %(ram_total)s, %(ram_percentage)s, %(disk_used)s, %(disk_total)s,
@@ -569,7 +631,8 @@ def store_metrics(metrics: Dict):
 		%(cpu_iowait_percent)s, %(cpu_steal_percent)s, %(ram_available_mb)s, %(net_interface)s,
 		%(procs_running)s, %(procs_blocked)s, %(procs_zombie)s, %(psi_cpu_some_avg60)s, %(psi_memory_some_avg60)s,
 		%(psi_memory_full_avg60)s, %(psi_io_some_avg60)s, %(psi_io_full_avg60)s,
-		%(boot_id)s, %(uptime_seconds)s, %(script_seconds)s, %(clock_skew_seconds)s
+		%(boot_id)s, %(uptime_seconds)s, %(script_seconds)s, %(clock_skew_seconds)s,
+		%(ecc_corrected)s, %(ecc_uncorrected)s, %(cpu_throttle_events)s, %(ecc_corrected_delta)s, %(cpu_throttle_delta)s
 	)
 	"""
 
@@ -577,10 +640,14 @@ def store_metrics(metrics: Dict):
         with psycopg2.connect(**DB_CONFIG) as conn:
             with conn.cursor() as cursor:
                 # Counters from a different boot are not comparable: no rates this run
-                cursor.execute("SELECT boot_id FROM server_metrics WHERE server_name = %s "
-                               "ORDER BY timestamp DESC LIMIT 1", (metrics["server_name"],))
+                cursor.execute("""
+					SELECT boot_id, ecc_corrected, cpu_throttle_events,
+						EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - timestamp))
+					FROM server_metrics WHERE server_name = %s ORDER BY timestamp DESC LIMIT 1
+				""", (metrics["server_name"],))
                 row = cursor.fetchone()
                 rebooted = bool(row and row[0] and metrics.get("boot_id") and row[0] != metrics["boot_id"])
+                metrics.update(hardware_deltas(row, metrics, rebooted))
                 cursor.execute(insert_query, metrics)
                 store_filesystems(cursor, metrics["server_name"], metrics.get("filesystems", []))
                 for svc in metrics.get("services", []):
@@ -601,6 +668,7 @@ def store_metrics(metrics: Dict):
                 store_counter_rows(cursor, metrics["server_name"], "server_network", "interface",
                                    [], NETWORK_COUNTERS, network_rates, metrics.get("network", []),
                                    reset=rebooted)
+                store_hardware(cursor, metrics["server_name"], metrics, reset=rebooted)
                 conn.commit()
         logger.info(
             f"Successfully stored metrics in database for {metrics['server_name']}"
@@ -647,6 +715,52 @@ def store_filesystems(cursor, server_name: str, filesystems: List[Dict]):
 				%(used_bytes)s, %(avail_bytes)s, %(use_percent)s, %(inodes_total)s, %(inodes_used)s,
 				%(inode_percent)s, %(state)s, %(read_only)s)
 		""", dict(fs, server_name=server_name))
+
+
+def hardware_deltas(previous_row, metrics: Dict, rebooted: bool) -> Dict:
+    """Growth of the since-boot ECC and throttle counters since the previous run.
+
+    previous_row: (boot_id, ecc_corrected, cpu_throttle_events, seconds ago) or None.
+    Deltas are None after a reboot, on the first run or after a long gap.
+    """
+    prev = None if rebooted or not previous_row else {
+        "ecc_corrected": previous_row[1], "cpu_throttle_events": previous_row[2]}
+    elapsed = float(previous_row[3]) if previous_row else None
+    deltas = {}
+    for counter, delta in (("ecc_corrected", "ecc_corrected_delta"),
+                           ("cpu_throttle_events", "cpu_throttle_delta")):
+        d = counter_deltas(prev, metrics, elapsed, [counter])
+        deltas[delta] = d[counter] if d else None
+    return deltas
+
+
+def ioerr_growth(prev: Optional[Dict], cur: Dict, elapsed: Optional[float]) -> Dict:
+    d = counter_deltas(prev, cur, elapsed, ["ioerr_count"])
+    return {"ioerr_delta": d["ioerr_count"] if d else None}
+
+
+def store_hardware(cursor, server_name: str, metrics: Dict, reset: bool = False):
+    """Append this run's RAID, disk-state, ext4-error and temperature rows."""
+    for md in metrics.get("md_arrays", []):
+        cursor.execute("""
+			INSERT INTO server_md_arrays (server_name, array_name, level, state, raid_disks,
+				degraded, failed, sync_action, sync_percent)
+			VALUES (%(server_name)s, %(array)s, %(level)s, %(state)s, %(raid_disks)s,
+				%(degraded)s, %(failed)s, %(sync_action)s, %(sync_percent)s)
+		""", dict(md, server_name=server_name, sync_action=md["sync_action"] or None))
+    store_counter_rows(cursor, server_name, "server_disk_state", "device",
+                       ["model", "state", "iotimeout_count"], ["ioerr_count"], ioerr_growth,
+                       metrics.get("disk_states", []), reset=reset)
+    for fs in metrics.get("fs_errors", []):
+        cursor.execute("""
+			INSERT INTO server_fs_errors (server_name, device, name, errors_count, first_error_at, last_error_at)
+			VALUES (%(server_name)s, %(device)s, %(name)s, %(errors_count)s, %(first_error_at)s, %(last_error_at)s)
+		""", dict(fs, server_name=server_name))
+    for t in metrics.get("temperatures", []):
+        cursor.execute("""
+			INSERT INTO server_temperatures (server_name, sensor_id, chip, sensor, temp_c, limit_c)
+			VALUES (%(server_name)s, %(sensor_id)s, %(chip)s, %(sensor)s, %(temp_c)s, %(limit_c)s)
+		""", dict(t, server_name=server_name))
 
 
 def store_sessions(cursor, server_name: str, sessions: List[Dict]):

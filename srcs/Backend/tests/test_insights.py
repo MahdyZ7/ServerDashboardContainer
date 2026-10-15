@@ -280,3 +280,64 @@ def test_license_expiry_attention_items():
         ("critical", "Cadence licenses expire in 3 days", "1 of 2 Cadence features expire on 15 Oct 2026."),
         ("warning", "Synopsys licenses expire in 25 days", "All 3 Synopsys features expire on 6 Nov 2026."),
     ]
+
+
+def _hardware(**details):
+    return build_attention_items([server("A", **details.pop("metrics", {}))], {}, {}, THRESHOLDS, NOW,
+                                 **{k: {"A": v} for k, v in details.items()})
+
+
+def test_degraded_raid1_is_critical_and_healthy_or_container_arrays_are_quiet():
+    degraded = {"array_name": "md126", "level": "raid1", "state": "clean", "raid_disks": 2,
+                "degraded": 1, "failed": 0, "sync_action": "idle", "sync_percent": None}
+    items = _hardware(raid_by_server=[degraded])
+    assert [(i["severity"], i["category"]) for i in items] == [("critical", "hardware")]
+    assert "running on 1 of 2 disks; one more disk failure loses its data" in items[0]["detail"]
+
+    healthy = dict(degraded, degraded=0)
+    assert _hardware(raid_by_server=[healthy]) == []
+
+    rebuilding = dict(degraded, sync_action="recover", sync_percent=42.0)
+    assert "Recover is 42% done" in _hardware(raid_by_server=[rebuilding])[0]["detail"]
+    resync = dict(healthy, sync_action="resync", sync_percent=10.0)
+    assert [i["severity"] for i in _hardware(raid_by_server=[resync])] == ["info"]
+
+
+def test_raid6_missing_one_disk_still_has_redundancy():
+    md = {"array_name": "md0", "level": "raid6", "state": "clean", "raid_disks": 6,
+          "degraded": 1, "failed": 0, "sync_action": "idle", "sync_percent": None}
+    assert "less redundancy than designed" in _hardware(raid_by_server=[md])[0]["detail"]
+
+
+def test_offline_disk_and_ext4_errors():
+    disks = [{"device": "sda", "model": "WDC", "state": "running"},
+             {"device": "nvme0n1", "model": "", "state": "live"},
+             {"device": "sdb", "model": "ST2000", "state": "offline"}]
+    items = _hardware(disk_states_by_server=disks)
+    assert [i["title"] for i in items] == ["A disk sdb is offline"]
+
+    fs = [{"device": "dm-0", "name": "vg-root", "errors_count": 3, "last_error_at": datetime(2026, 9, 30, 8, 0)},
+          {"device": "dm-1", "name": "vg-home", "errors_count": 0, "last_error_at": None}]
+    items = _hardware(fs_errors_by_server=fs)
+    assert [i["severity"] for i in items] == ["warning"]
+    assert "3 errors on dm-0, most recently 2026-09-30 08:00" in items[0]["detail"]
+
+
+def test_ecc_errors_and_throttling():
+    assert _hardware(metrics={"ecc_corrected": 5, "ecc_corrected_delta": 0, "ecc_uncorrected": 0}) == []
+    items = _hardware(metrics={"ecc_corrected": 7, "ecc_corrected_delta": 2, "ecc_uncorrected": 0})
+    assert [i["severity"] for i in items] == ["warning"]
+    items = _hardware(metrics={"ecc_corrected": 7, "ecc_corrected_delta": 2, "ecc_uncorrected": 1})
+    assert [i["severity"] for i in items] == ["critical"]
+    items = _hardware(metrics={"cpu_throttle_delta": 12})
+    assert [i["severity"] for i in items] == ["info"]
+
+
+def test_temperatures_against_the_sensor_limit():
+    temps = [{"sensor_id": "hwmon1", "chip": "coretemp", "sensor": "Package id 0", "temp_c": 60, "limit_c": 84},
+             {"sensor_id": "hwmon2", "chip": "coretemp", "sensor": "Package id 1", "temp_c": 76, "limit_c": 84},
+             {"sensor_id": "hwmon0", "chip": "", "sensor": "", "temp_c": 121, "limit_c": 120},
+             {"sensor_id": "hwmon3", "chip": "acpitz", "sensor": "", "temp_c": 90, "limit_c": None}]
+    items = _hardware(temperatures_by_server=temps)
+    assert [(i["severity"], i["metric"]["sensor"]) for i in items] == [
+        ("critical", "hwmon0"), ("warning", "coretemp Package id 1")]

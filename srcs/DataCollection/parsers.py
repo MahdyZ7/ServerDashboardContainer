@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 
 FORMAT_VERSION = "2"       # TopUsers.sh
 HOST_FORMAT_VERSION = "3"  # mini_monitering.sh: fs= gained state and read_only, run metadata keys
+# New record types and keys are additive (an older parser ignores them), so they keep format 3
 
 # Sentinel for a disk scan that did not run or did not finish: keep the stored value
 DISK_NOT_COLLECTED = object()
@@ -78,6 +79,10 @@ SERVER_METRIC_TYPES = {
     "uptime_seconds": _int,
     "script_seconds": _int,
     "collected_at": _int,
+    # Hardware counters since boot; empty when the kernel has no EDAC driver / throttle files
+    "ecc_corrected": _int,
+    "ecc_uncorrected": _int,
+    "cpu_throttle_events": _int,
 }
 
 # Repeated records in the key=value output: key -> (result list name, TSV columns).
@@ -98,9 +103,20 @@ RECORD_TYPES = {
                           "idle_seconds", "viewers"]),
     # state: mounted, unresponsive or missing
     "mnt": ("mount_checks", ["name", "state", "mount_point", "source", "fstype"]),
+    # Software RAID (containers skipped); degraded = missing members, failed = members marked faulty
+    "md": ("md_arrays", ["array", "level", "state", "raid_disks", "degraded", "failed",
+                         "sync_action", "sync_percent"]),
+    # Non-removable SCSI/SATA/NVMe disks; state running (or live for NVMe) is healthy
+    "hwdisk": ("disk_states", ["device", "model", "state", "ioerr_count", "iotimeout_count"]),
+    # ext4 superblock error count (kept until fsck); times are epochs, 0 = none
+    "fserr": ("fs_errors", ["device", "name", "errors_count", "first_error_epoch", "last_error_epoch"]),
+    # Hottest sensor per hwmon chip, millidegrees C; limit = the chip's crit (else max) value
+    "temp": ("temperatures", ["sensor_id", "chip", "sensor", "temp_mc", "limit_mc"]),
 }
 # Columns besides the first that hold text rather than numbers
-TEXT_COLUMNS = {"fstype", "source", "name", "state", "username", "session", "remote_host", "mount_point"}
+TEXT_COLUMNS = {"fstype", "source", "name", "state", "username", "session", "remote_host", "mount_point",
+                "level", "sync_action", "model", "chip", "sensor"}
+FLOAT_COLUMNS = {"sync_percent"}
 
 
 def parse_monitoring_data(data: str) -> Dict:
@@ -140,7 +156,10 @@ def _parse_record(key: str, value: str, columns: List[str]) -> Dict:
     record = {}
     for column, field in zip(columns, fields):
         try:
-            record[column] = field if column == columns[0] or column in TEXT_COLUMNS else _int(field)
+            if column == columns[0] or column in TEXT_COLUMNS:
+                record[column] = field
+            else:
+                record[column] = (_float if column in FLOAT_COLUMNS else _int)(field)
         except ValueError as e:
             raise ParseError(f"{key}= record: bad {column} {field!r}") from e
     if key == "fs":
@@ -149,6 +168,14 @@ def _parse_record(key: str, value: str, columns: List[str]) -> Dict:
         # Same basis as df's Use%: space reserved for root counts as unavailable
         record["use_percent"] = round(used / (used + avail) * 100, 1) if used is not None and avail and used + avail else None
         record["inode_percent"] = round(iused / inodes * 100, 1) if inodes and iused is not None else None
+    elif key == "temp":
+        record["temp_c"] = record["temp_mc"] / 1000 if record["temp_mc"] is not None else None
+        # Drivers report 0 when they know no limit
+        record["limit_c"] = record["limit_mc"] / 1000 if record["limit_mc"] else None
+    elif key == "fserr":
+        for edge in ("first", "last"):
+            epoch = record.pop(f"{edge}_error_epoch")
+            record[f"{edge}_error_at"] = datetime.fromtimestamp(epoch) if epoch else None
     return record
 
 

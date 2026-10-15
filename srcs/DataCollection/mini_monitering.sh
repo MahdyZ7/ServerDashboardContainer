@@ -350,6 +350,78 @@ NETWORK=$(for dir in /sys/class/net/*; do
 	printf '\n'
 done)
 
+# Hardware health readable without root. Every source is optional: a missing
+# sysfs file gives no record or an empty value, never a zero.
+
+# Software RAID. IMSM/DDF containers (no level) only hold metadata and are skipped.
+# Line: name level state raid_disks degraded failed sync_action sync_percent
+MD_ARRAYS=$(for md in /sys/block/md*/md; do
+	level=$(cat "$md/level" 2>/dev/null)
+	[ -n "$level" ] && [ "$level" != container ] || continue
+	name=${md%/md}; name=${name##*/}
+	failed=0
+	for st in "$md"/dev-*/state; do
+		grep -qs faulty "$st" && failed=$((failed + 1))
+	done
+	# sync_completed is "done / total" sectors while a resync or rebuild runs, else "none"
+	pct=$(awk '$2 == "/" && $3 > 0 {printf "%.1f", $1 / $3 * 100}' "$md/sync_completed" 2>/dev/null)
+	printf 'md=%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$level" "$(cat "$md/array_state" 2>/dev/null)" \
+		"$(cat "$md/raid_disks" 2>/dev/null)" "$(cat "$md/degraded" 2>/dev/null)" "$failed" \
+		"$(cat "$md/sync_action" 2>/dev/null)" "$pct"
+done)
+
+# Disk state (offline = the kernel gave up on it) and error counters since boot, for
+# non-removable disks. ioerr_cnt also counts benign failed commands, so only its growth
+# means anything. Line: device model state ioerr_count iotimeout_count
+hex_file() { local v; v=$(cat "$1" 2>/dev/null) && [ -n "$v" ] && printf '%d' "$v"; }
+DISK_STATES=$(for st in /sys/block/*/device/state; do
+	[ -r "$st" ] || continue
+	b=${st%/device/state}; dev=${b##*/}
+	case $dev in sr*|loop*|fd*) continue ;; esac
+	[ "$(cat "$b/removable" 2>/dev/null)" = 1 ] && continue
+	model=$(cat "$b/device/model" 2>/dev/null | tr '\t' ' ' | sed 's/ *$//')
+	printf 'hwdisk=%s\t%s\t%s\t%s\t%s\n' "$dev" "$model" "$(cat "$st" 2>/dev/null)" \
+		"$(hex_file "$b/device/ioerr_cnt")" "$(hex_file "$b/device/iotmo_cnt")"
+done)
+
+# ext4 errors recorded in the superblock; they stay until fsck clears them (RHEL 7+ kernels).
+# Line: device name errors_count first_error_epoch last_error_epoch
+FS_ERRORS=$(for f in /sys/fs/ext4/*/errors_count; do
+	[ -r "$f" ] || continue
+	d=${f%/errors_count}; dev=${d##*/}
+	name=$(cat "/sys/block/$dev/dm/name" 2>/dev/null) || name=$dev
+	printf 'fserr=%s\t%s\t%s\t%s\t%s\n' "$dev" "$name" "$(cat "$f")" \
+		"$(cat "$d/first_error_time" 2>/dev/null)" "$(cat "$d/last_error_time" 2>/dev/null)"
+done)
+
+# Hottest sensor per hwmon chip, millidegrees C, with that sensor's crit (else max) limit.
+# RHEL 6 drivers keep the files under device/. Line: hwmonN chip sensor temp_mc limit_mc
+TEMPERATURES=$(for h in /sys/class/hwmon/hwmon*; do
+	dir=$h
+	ls "$dir"/temp*_input >/dev/null 2>&1 || dir=$h/device
+	chip=$(cat "$dir/name" 2>/dev/null || cat "$h/name" 2>/dev/null)
+	best="" label="" limit=""
+	for t in "$dir"/temp*_input; do
+		v=$(cat "$t" 2>/dev/null)
+		[[ $v =~ ^-?[0-9]+$ ]] || continue
+		if [ -z "$best" ] || [ "$v" -gt "$best" ]; then
+			p=${t%_input}
+			best=$v
+			label=$(cat "${p}_label" 2>/dev/null)
+			limit=$(cat "${p}_crit" 2>/dev/null || cat "${p}_max" 2>/dev/null)
+		fi
+	done
+	[ -n "$best" ] && printf 'temp=%s\t%s\t%s\t%s\t%s\n' "${h##*/}" "${chip//$'\t'/ }" "${label//$'\t'/ }" "$best" "$limit"
+done)
+
+# Memory errors since boot (EDAC; empty without a driver) and CPU thermal throttle
+# events summed over logical CPUs (package events repeat on every CPU of the package)
+sum_files() { cat "$@" 2>/dev/null | awk '{s += $1} END {if (NR) printf "%d", s}'; }
+ECC_CE=$(sum_files /sys/devices/system/edac/mc/mc[0-9]*/ce_count)
+ECC_UE=$(sum_files /sys/devices/system/edac/mc/mc[0-9]*/ue_count)
+THROTTLE=$(sum_files /sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/core_throttle_count \
+	/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/package_throttle_count)
+
 # Cumulative RX/TX counters of the default-route interface
 NET_IFACE=$(ip route get 8.8.8.8 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i+1); exit}}')
 if [ -z "$NET_IFACE" ]; then
@@ -409,6 +481,13 @@ if $kv; then
 		[ -n "$SERVICE_LINES" ] && echo "$SERVICE_LINES"
 		[ -n "$SESSION_LINES" ] && echo "$SESSION_LINES"
 		[ -n "$MOUNT_LINES" ] && echo "$MOUNT_LINES"
+		echo "ecc_corrected=$ECC_CE"
+		echo "ecc_uncorrected=$ECC_UE"
+		echo "cpu_throttle_events=$THROTTLE"
+		[ -n "$MD_ARRAYS" ] && echo "$MD_ARRAYS"
+		[ -n "$DISK_STATES" ] && echo "$DISK_STATES"
+		[ -n "$FS_ERRORS" ] && echo "$FS_ERRORS"
+		[ -n "$TEMPERATURES" ] && echo "$TEMPERATURES"
 		# Last, so they cover the whole run; the collector compares collected_at with its own clock
 		echo "script_seconds=$SECONDS"
 		echo "collected_at=$(date +%s)"
@@ -435,5 +514,10 @@ else
 	printf "%-25s: cpu %s, memory %s/%s, io %s/%s (some/full, %% of 60 s)\n" "Pressure" \
 		"${PSI_CPU_SOME:-n/a}" "${PSI_MEM_SOME:-n/a}" "${PSI_MEM_FULL:-n/a}" "${PSI_IO_SOME:-n/a}" "${PSI_IO_FULL:-n/a}"
 	printf "%s\n" "${FILESYSTEMS}" | awk -F'\t' 'NF {sub("fs=", "", $1); printf "%-25s: %s %s, %s%s\n", "Filesystem " $1, $2, $3, ($9 == "mounted" ? sprintf("%.0f%% used", $4 > 0 ? $5 / $4 * 100 : 0) : $9), ($10 == 1 ? ", read-only" : "")}'
+	printf "%s\n" "${MD_ARRAYS}" | awk -F'\t' 'NF {sub("md=", "", $1); printf "%-25s: %s %s, %s of %s disks missing, %s failed%s\n", "RAID " $1, $2, $3, $5, $4, $6, ($7 != "" && $7 != "idle" ? ", " $7 " " $8 "%" : "")}'
+	printf "%s\n" "${DISK_STATES}" | awk -F'\t' 'NF {sub("hwdisk=", "", $1); printf "%-25s: %s, %s, io errors %s\n", "Disk " $1, $2, $3, $4}'
+	printf "%s\n" "${FS_ERRORS}" | awk -F'\t' 'NF {sub("fserr=", "", $1); printf "%-25s: %s errors\n", "ext4 " $2, $3}'
+	printf "%s\n" "${TEMPERATURES}" | awk -F'\t' 'NF {printf "%-25s: %.1f C (limit %s)\n", "Temp " $2 " " $3, $4 / 1000, ($5 != "" ? $5 / 1000 " C" : "n/a")}'
+	printf "%-25s: ECC %s corrected, %s uncorrected; %s CPU throttle events\n" "Hardware" "${ECC_CE:-n/a}" "${ECC_UE:-n/a}" "${THROTTLE:-n/a}"
 	printf "%-25s: %s (RX: %s bytes, TX: %s bytes)\n" "Network" "${NET_IFACE}" "${NET_RX_BYTES}" "${NET_TX_BYTES}"
 fi

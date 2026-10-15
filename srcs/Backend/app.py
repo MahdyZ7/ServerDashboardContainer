@@ -566,9 +566,15 @@ def create_app(config_class=Config):
     # Rows from one collection run share a timestamp (one transaction), so the
     # latest run per server is the rows at that server's newest timestamp.
     DETAIL_TABLES = {"filesystems": "server_filesystems", "disk-io": "server_disk_io",
-                     "network": "server_network", "services": "server_services"}
+                     "network": "server_network", "services": "server_services",
+                     "raid": "server_md_arrays", "disks": "server_disk_state",
+                     "fs-errors": "server_fs_errors", "temperatures": "server_temperatures"}
 
     def _latest_detail_rows(cursor, table, server_name=None):
+        # Newer tables exist only once the collector has run its schema setup
+        cursor.execute("SELECT to_regclass(%s)", (table,))
+        if cursor.fetchone()[0] is None:
+            return []
         return _fetch_dicts(cursor, f"""
             SELECT d.* FROM {table} d
             JOIN (SELECT server_name, MAX(timestamp) AS ts FROM {table}
@@ -672,6 +678,10 @@ def create_app(config_class=Config):
                 disk_io_by_server=details["disk-io"],
                 network_by_server=details["network"],
                 services_by_server=details["services"],
+                raid_by_server=details["raid"],
+                disk_states_by_server=details["disks"],
+                fs_errors_by_server=details["fs-errors"],
+                temperatures_by_server=details["temperatures"],
                 collection_errors=_collection_errors(cursor),
             ) + build_license_items(*_current_licenses(cursor), now,
                                     validity=_license_validity(cursor, now.date()))
@@ -793,9 +803,10 @@ def create_app(config_class=Config):
             if conn:
                 conn.close()
 
-    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services):detail>", methods=["GET"])
+    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures):detail>", methods=["GET"])
     def get_server_detail(server_name, detail):
-        """Latest per-mount, per-device or per-interface rows for one server.
+        """Latest per-mount, per-device, per-interface, per-service or hardware-health
+        (RAID, disk state, ext4 errors, temperatures) rows for one server.
 
         Disk I/O and network rates are averages since the previous collection run.
         """

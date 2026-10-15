@@ -187,6 +187,41 @@ class HostMetricsTests(unittest.TestCase):
         self.assertIsNone(fs["use_percent"])
         self.assertIsNone(fs["inode_percent"])
 
+    def test_hardware_records_parse(self):
+        metrics = parse_monitoring_data(
+            "format_version=3\necc_corrected=4\necc_uncorrected=\ncpu_throttle_events=0\n"
+            "md=md126\traid1\tclean\t2\t1\t0\trecover\t42.5\n"
+            "md=md0\traid0\tclean\t2\t\t0\t\t\n"
+            "hwdisk=sda\tWDC WD2003FZEX-0\trunning\t195686\t\n"
+            "fserr=dm-0\tvg-root\t3\t1759219200\t0\n"
+            "temp=hwmon1\tcoretemp\tPackage id 0\t44000\t100000\n"
+            "temp=hwmon0\t\t\t56500\t0\n")
+        self.assertEqual((metrics["ecc_corrected"], metrics["ecc_uncorrected"]), (4, None))
+        rebuild, raid0 = metrics["md_arrays"]
+        self.assertEqual((rebuild["degraded"], rebuild["sync_action"], rebuild["sync_percent"]), (1, "recover", 42.5))
+        self.assertIsNone(raid0["degraded"])  # raid0 has no redundancy to lose
+        self.assertEqual(metrics["disk_states"][0]["iotimeout_count"], None)
+        fs = metrics["fs_errors"][0]
+        self.assertEqual((fs["errors_count"], fs["last_error_at"]), (3, None))
+        self.assertEqual(fs["first_error_at"], datetime.fromtimestamp(1759219200))
+        hot, nolimit = metrics["temperatures"]
+        self.assertEqual((hot["temp_c"], hot["limit_c"]), (44.0, 100.0))
+        self.assertEqual((nolimit["temp_c"], nolimit["limit_c"]), (56.5, None))
+
+    def test_live_hardware_records_match_sysfs(self):
+        metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        for d in metrics["disk_states"]:
+            block = Path("/sys/block") / d["device"]
+            self.assertEqual((block / "removable").read_text().strip(), "0", d)
+            self.assertEqual(d["state"], (block / "device/state").read_text().strip())
+        arrays = sorted(md.parent.parent.name for md in Path("/sys/block").glob("md*/md")
+                        if (md / "level").read_text().strip() not in ("", "container"))
+        self.assertEqual(sorted(md["array"] for md in metrics["md_arrays"]), arrays)
+        for t in metrics["temperatures"]:
+            self.assertTrue(-40 < t["temp_c"] < 150, t)
+        edac = list(Path("/sys/devices/system/edac/mc").glob("mc[0-9]*/ce_count"))
+        self.assertEqual(metrics["ecc_corrected"] is None, not edac)
+
     def test_old_or_unknown_format_is_rejected(self):
         with self.assertRaises(ParseError):
             parse_monitoring_data("Linux,RHEL 9,2,8,1G/2G,50,1T/2T,50%,0.1,0.2,0.3")
@@ -295,6 +330,23 @@ class BackendTests(unittest.TestCase):
     def test_rates_continue_within_a_boot_and_restart_after_reboot(self):
         self.assertEqual(self.store(reset=False)["rx_bps"], 10)
         self.assertIsNone(self.store(reset=True)["rx_bps"])
+
+    def test_hardware_counter_growth(self):
+        previous = ("boot-1", 5, 100, 900.0)
+        cur = {"ecc_corrected": 7, "cpu_throttle_events": 100}
+        self.assertEqual(backend.hardware_deltas(previous, cur, rebooted=False),
+                         {"ecc_corrected_delta": 2, "cpu_throttle_delta": 0})
+        self.assertEqual(backend.hardware_deltas(previous, cur, rebooted=True),
+                         {"ecc_corrected_delta": None, "cpu_throttle_delta": None})
+        # No EDAC driver: unknown, while the throttle delta still works
+        self.assertEqual(backend.hardware_deltas(("b", None, 90, 900.0), {"ecc_corrected": None, "cpu_throttle_events": 95}, False),
+                         {"ecc_corrected_delta": None, "cpu_throttle_delta": 5})
+
+    def test_disk_io_error_growth(self):
+        cursor = FakeCursor([("sda", 1000, 900.0)])
+        disk = dict(device="sda", model="WDC", state="running", ioerr_count=1004, iotimeout_count=None)
+        backend.store_hardware(cursor, "a", {"disk_states": [disk]})
+        self.assertEqual(cursor.inserts[0]["ioerr_delta"], 4)
 
     def test_clock_skew_from_collected_at(self):
         ahead = int(time.time()) + 120
