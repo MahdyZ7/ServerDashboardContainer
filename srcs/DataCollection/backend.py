@@ -106,7 +106,11 @@ def init_db():
 				psi_memory_some_avg60 NUMERIC(6,2),
 				psi_memory_full_avg60 NUMERIC(6,2),
 				psi_io_some_avg60 NUMERIC(6,2),
-				psi_io_full_avg60 NUMERIC(6,2)
+				psi_io_full_avg60 NUMERIC(6,2),
+				boot_id VARCHAR(36),
+				uptime_seconds BIGINT,
+				script_seconds INT,
+				clock_skew_seconds INT
 		)
 	"""
 
@@ -157,6 +161,12 @@ def init_db():
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS psi_memory_full_avg60 NUMERIC(6,2)",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS psi_io_some_avg60 NUMERIC(6,2)",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS psi_io_full_avg60 NUMERIC(6,2)",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS boot_id VARCHAR(36)",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS uptime_seconds BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS script_seconds INT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS clock_skew_seconds INT",
+        "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS state VARCHAR(16)",
+        "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS read_only BOOLEAN",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS io_read_bytes BIGINT DEFAULT 0",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS io_write_bytes BIGINT DEFAULT 0",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS uid BIGINT",
@@ -187,7 +197,9 @@ def init_db():
 			use_percent NUMERIC(5,1),
 			inodes_total BIGINT,
 			inodes_used BIGINT,
-			inode_percent NUMERIC(5,1)
+			inode_percent NUMERIC(5,1),
+			state VARCHAR(16),
+			read_only BOOLEAN
 		)""",
         """
 		CREATE TABLE IF NOT EXISTS server_disk_io (
@@ -514,7 +526,12 @@ def run_monitoring_script(server: Dict) -> Dict:
     output = run_remote_script(server, "mini_monitering.sh",
                                ["--kv", "--services", MONITORED_SERVICES, "--mounts", REQUIRED_MOUNTS],
                                METRICS_TIMEOUT_SECONDS)
-    return parse_monitoring_data(output)
+    received_at = time.time()
+    metrics = parse_monitoring_data(output)
+    # Server clock minus ours, read when the script ended (SSH latency is well under a second)
+    collected_at = metrics.get("collected_at")
+    metrics["clock_skew_seconds"] = round(collected_at - received_at) if collected_at else None
+    return metrics
 
 
 def get_top_users(server: Dict, get_storage_usage: bool = False) -> Dict:
@@ -540,7 +557,8 @@ def store_metrics(metrics: Dict):
 		net_rx_bytes, net_tx_bytes,
 		cpu_iowait_percent, cpu_steal_percent, ram_available_mb, net_interface,
 		procs_running, procs_blocked, procs_zombie, psi_cpu_some_avg60, psi_memory_some_avg60,
-		psi_memory_full_avg60, psi_io_some_avg60, psi_io_full_avg60
+		psi_memory_full_avg60, psi_io_some_avg60, psi_io_full_avg60,
+		boot_id, uptime_seconds, script_seconds, clock_skew_seconds
 	) VALUES (
 		%(server_name)s, %(architecture)s, %(operating_system)s, %(physical_cpus)s, %(virtual_cpus)s,
 		%(ram_used)s, %(ram_total)s, %(ram_percentage)s, %(disk_used)s, %(disk_total)s,
@@ -550,13 +568,19 @@ def store_metrics(metrics: Dict):
 		%(net_rx_bytes)s, %(net_tx_bytes)s,
 		%(cpu_iowait_percent)s, %(cpu_steal_percent)s, %(ram_available_mb)s, %(net_interface)s,
 		%(procs_running)s, %(procs_blocked)s, %(procs_zombie)s, %(psi_cpu_some_avg60)s, %(psi_memory_some_avg60)s,
-		%(psi_memory_full_avg60)s, %(psi_io_some_avg60)s, %(psi_io_full_avg60)s
+		%(psi_memory_full_avg60)s, %(psi_io_some_avg60)s, %(psi_io_full_avg60)s,
+		%(boot_id)s, %(uptime_seconds)s, %(script_seconds)s, %(clock_skew_seconds)s
 	)
 	"""
 
     try:
         with psycopg2.connect(**DB_CONFIG) as conn:
             with conn.cursor() as cursor:
+                # Counters from a different boot are not comparable: no rates this run
+                cursor.execute("SELECT boot_id FROM server_metrics WHERE server_name = %s "
+                               "ORDER BY timestamp DESC LIMIT 1", (metrics["server_name"],))
+                row = cursor.fetchone()
+                rebooted = bool(row and row[0] and metrics.get("boot_id") and row[0] != metrics["boot_id"])
                 cursor.execute(insert_query, metrics)
                 store_filesystems(cursor, metrics["server_name"], metrics.get("filesystems", []))
                 for svc in metrics.get("services", []):
@@ -572,9 +596,11 @@ def store_metrics(metrics: Dict):
 					""", (metrics["server_name"], mnt["name"], mnt["state"],
                           mnt["mount_point"] or None, mnt["source"] or None, mnt["fstype"] or None))
                 store_counter_rows(cursor, metrics["server_name"], "server_disk_io", "device",
-                                   ["name"], DISK_COUNTERS, disk_rates, metrics.get("block_devices", []))
+                                   ["name"], DISK_COUNTERS, disk_rates, metrics.get("block_devices", []),
+                                   reset=rebooted)
                 store_counter_rows(cursor, metrics["server_name"], "server_network", "interface",
-                                   [], NETWORK_COUNTERS, network_rates, metrics.get("network", []))
+                                   [], NETWORK_COUNTERS, network_rates, metrics.get("network", []),
+                                   reset=rebooted)
                 conn.commit()
         logger.info(
             f"Successfully stored metrics in database for {metrics['server_name']}"
@@ -615,10 +641,11 @@ def store_filesystems(cursor, server_name: str, filesystems: List[Dict]):
     for fs in filesystems:
         cursor.execute("""
 			INSERT INTO server_filesystems (server_name, mount_point, fstype, source, size_bytes,
-				used_bytes, avail_bytes, use_percent, inodes_total, inodes_used, inode_percent)
+				used_bytes, avail_bytes, use_percent, inodes_total, inodes_used, inode_percent,
+				state, read_only)
 			VALUES (%(server_name)s, %(mount_point)s, %(fstype)s, %(source)s, %(size_bytes)s,
 				%(used_bytes)s, %(avail_bytes)s, %(use_percent)s, %(inodes_total)s, %(inodes_used)s,
-				%(inode_percent)s)
+				%(inode_percent)s, %(state)s, %(read_only)s)
 		""", dict(fs, server_name=server_name))
 
 
@@ -637,9 +664,10 @@ def store_sessions(cursor, server_name: str, sessions: List[Dict]):
 
 
 def store_counter_rows(cursor, server_name: str, table: str, key: str, labels: List[str],
-                       counters: List[str], rate_fn, rows: List[Dict]):
+                       counters: List[str], rate_fn, rows: List[Dict], reset: bool = False):
     """Append counter rows, with rates computed against each key's previous row.
 
+    reset: the server rebooted since the previous run, so there is no previous row.
     `table`, `key`, `labels` and `counters` are code constants, never user input.
     """
     if not rows:
@@ -654,6 +682,8 @@ def store_counter_rows(cursor, server_name: str, table: str, key: str, labels: L
     previous = {}
     for row in cursor.fetchall():
         previous[row[0]] = (dict(zip(counters, row[1:-1])), float(row[-1]))
+    if reset:
+        previous = {}
 
     for row in rows:
         prev, elapsed = previous.get(row[key], (None, None))

@@ -30,6 +30,10 @@ DISK_UTIL_WARNING = 80
 NIC_ERRORS_WARNING = 10
 # Unreaped processes worth chasing (each holds a PID slot)
 ZOMBIE_INFO = 100
+# A boot this recent is worth mentioning: jobs running before it were lost
+RECENT_REBOOT_SECONDS = 24 * 3600
+# Server clock vs the collector's; builds, license checkouts and NFS need agreement
+CLOCK_SKEW_WARNING = 60
 
 _SIZE_UNITS = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
 
@@ -120,6 +124,23 @@ def build_attention_items(
                 minutes_since_report=round(age))
             continue
 
+        uptime = s.get("uptime_seconds")
+        if uptime is not None and _num(uptime) < RECENT_REBOOT_SECONDS:
+            add("info", "reboot", name, f"{name} restarted {_num(uptime) / 3600:.1f} h ago",
+                f"Booted {s.get('last_boot') or 'recently'}; jobs and sessions from before then are gone.",
+                "If the restart was not planned, find out why: last -x reboot shutdown | head, then "
+                "journalctl -b -1 -e (RHEL 7+) or /var/log/messages (RHEL 6).",
+                uptime_seconds=_num(uptime))
+
+        skew = s.get("clock_skew_seconds")
+        if skew is not None and abs(_num(skew)) >= CLOCK_SKEW_WARNING:
+            add("warning", "time", name,
+                f"{name} clock is {abs(_num(skew)):.0f} s {'ahead' if _num(skew) > 0 else 'behind'}",
+                "Build tools, license checkouts and NFS file times assume clocks agree.",
+                "Check time sync: chronyc tracking (RHEL 7+) or ntpq -p (RHEL 6), and that "
+                "chronyd / ntpd is running and enabled.",
+                clock_skew_seconds=_num(skew))
+
         # Disk: current fill level, and a fill-date forecast from the 14-day trend.
         disk = _num(s.get("disk_percentage"))
         growth = disk_growth.get(name, 0.0) or 0.0
@@ -133,9 +154,16 @@ def build_attention_items(
             mount_alerts = 0
             for m in mounts:
                 if (m.get("fstype") or "") in REMOTE_FSTYPES:
-                    entry = shared_mounts.setdefault(m.get("source") or m["mount_point"], dict(m, servers=[]))
+                    key = m.get("source") or m["mount_point"]
+                    entry = shared_mounts.setdefault(key, dict(m, servers=[], hung_on=[]))
+                    # Fill levels come from any server that could read the export
+                    if entry.get("use_percent") is None and m.get("use_percent") is not None:
+                        entry.update(m)
                     entry["servers"].append(name)
+                    if m.get("state") == "unresponsive":
+                        entry["hung_on"].append(name)
                     continue
+                mount_alerts += _mount_state_items(add, name, m)
                 mount_alerts += _mount_items(add, name, m, users, thresholds)
             if days_to_full is not None and not mount_alerts:
                 soon = days_to_full <= FORECAST_HORIZON_DAYS
@@ -254,6 +282,19 @@ def build_attention_items(
     # Each network export once, listing the servers that mount it
     for entry in shared_mounts.values():
         servers_list = sorted(set(entry["servers"]))
+        hung = sorted(set(entry["hung_on"]))
+        if hung:
+            everywhere = hung == servers_list
+            source = entry.get("source") or entry["mount_point"]
+            add("critical" if everywhere else "warning", "disk", hung[0],
+                f"Shared {entry['mount_point']} is not responding",
+                f"No answer from {source} within 5 s on {', '.join(hung)}"
+                + ("." if everywhere else f"; still reachable from {', '.join(s for s in servers_list if s not in hung)}.")
+                + " Anything touching the path hangs.",
+                "Check the NFS server and the network path to it."
+                if everywhere else
+                f"Check the network and NFS client on {', '.join(hung)} (dmesg | grep -i nfs; nfsstat -rc).",
+                mount_point=entry["mount_point"], hung_on=hung)
         _mount_items(add, servers_list[0], entry, [], thresholds,
                      shared_on=servers_list)
 
@@ -291,6 +332,27 @@ def _mount_items(add, server: str, m: Dict[str, Any], users: List[Dict[str, Any]
             mount_point=mount, inode_percent=_num(inodes))
         added += 1
     return added
+
+
+def _mount_state_items(add, server: str, m: Dict[str, Any]) -> int:
+    """Items for a local filesystem that hangs or has gone read-only; returns how many."""
+    mount = m["mount_point"]
+    if m.get("state") == "unresponsive":
+        add("critical", "disk", server, f"{server} {mount} is not responding",
+            f"{m.get('source') or mount} did not answer within 5 s; anything touching it hangs.",
+            "Check the kernel log (dmesg | tail -50) for disk or controller errors.",
+            mount_point=mount, state="unresponsive")
+        return 1
+    # A block-device filesystem that turned read-only usually hit I/O or metadata errors
+    if m.get("read_only") and m.get("state") == "mounted" and (m.get("source") or "").startswith("/dev/"):
+        add("warning", "disk", server, f"{server} {mount} is read-only",
+            f"{m['source']} is mounted read-only, so writes fail. XFS and ext4 switch to "
+            "read-only after disk or metadata errors.",
+            "Check dmesg for filesystem errors; if it was not intended, repair "
+            "(xfs_repair / e2fsck on the unmounted device) and remount.",
+            mount_point=mount, read_only=True)
+        return 1
+    return 0
 
 
 def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:

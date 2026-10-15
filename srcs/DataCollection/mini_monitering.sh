@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Host metrics for one server.
-#   --kv               machine output: one key=value per line (format_version=2);
+#   --kv               machine output: one key=value per line (format_version=3);
 #                      an empty value means "not measured", never zero
 #   --sample-seconds N CPU sampling window (default 1)
 #   --services "a b"   services to report (default "sshd crond"); state is active,
@@ -61,13 +61,6 @@ SWAP_TOTAL_MB=$((SWAP_TOTAL_KB / 1024))
 SWAP_USED_MB=$(((SWAP_TOTAL_KB - SWAP_FREE_KB) / 1024))
 SWAP_PERC=$(awk -v t="$SWAP_TOTAL_KB" -v f="$SWAP_FREE_KB" 'BEGIN {if (t > 0) printf "%.0f", (t-f)/t*100; else print 0}')
 
-# Local disk capacity, excluding memory-backed and image filesystems.
-# Totals hide individual full mounts; per-mount data is a planned addition.
-DISK_DATA=$(timeout 20 df -h -l --total -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk '$1 == "total"')
-DISK_TOTAL=$(echo "$DISK_DATA" | awk '{print $2}')
-DISK_USED=$(echo "$DISK_DATA" | awk '{print $3}')
-DISK_PERC=$(echo "$DISK_DATA" | awk '{gsub("%", "", $5); print $5}')
-
 read -r LOAD_1 LOAD_5 LOAD_15 _ < /proc/loadavg
 
 # CPU utilisation over a real sampling window. /proc/stat "cpu" columns:
@@ -90,6 +83,9 @@ read -r CPU_USAGE CPU_IOWAIT CPU_STEAL < <(awk \
 # prints no year under LC_ALL=C
 BTIME=$(awk '/^btime/ {print $2}' /proc/stat)
 LAST_BOOT=$(date -d "@$BTIME" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
+# boot_id changes on every boot: kernel counters from different boots are not comparable
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+UPTIME_SECONDS=$(awk '{printf "%d", $1}' /proc/uptime)
 USER_LOG=$(who | awk '{print $1}' | sort -u | wc -l)
 
 read -r PROCS_RUNNING PROCS_BLOCKED < <(awk '/^procs_running/ {r=$2} /^procs_blocked/ {b=$2} END {print r, b}' /proc/stat)
@@ -246,31 +242,86 @@ PSI_MEM_FULL=$(psi memory full)
 PSI_IO_SOME=$(psi io some)
 PSI_IO_FULL=$(psi io full)
 
-# Per-mount capacity and inodes (local and network; network mounts may hang, so
-# fall back to local-only on timeout). Line: mount fstype source size used avail inodes inodes_used
-SKIP_FS='^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|iso9660|udf|proc|sysfs|autofs)$'
-df_all() {
-	local out
-	out=$(timeout 15 df -P "$@" 2>/dev/null)
-	[ $? -eq 124 ] && out=$(timeout 15 df -P -l "$@" 2>/dev/null)
-	printf '%s\n' "$out"
-}
-# The mount point is everything after the 6th (-T) or 5th (-i) column and may contain spaces
-FILESYSTEMS=$(awk -v skip="$SKIP_FS" '
-	FNR == 1 { next }
-	FILENAME == "-" || NR == FNR {
-		m = $0; for (i = 1; i <= 6; i++) sub(/^[^ ]+ +/, "", m)
-		if ($2 ~ skip || $1 ~ /^\/dev\/loop/) next
-		order[++n] = m; src[m] = $1; type[m] = $2; size[m] = $3; used[m] = $4; avail[m] = $5
-		next
-	}
-	{ m = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", m); itot[m] = $2; iused[m] = $3 }
-	END {
-		for (k = 1; k <= n; k++) {
-			m = order[k]
-			printf "fs=%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", m, type[m], src[m], size[m], used[m], avail[m], itot[m], iused[m]
+# Per-mount capacity and inodes, local and network. Mounts come from /proc/mounts
+# (never hangs); each gets its own `stat -f`, all in parallel, so a hung NFS export
+# costs at most STAT_TIMEOUT seconds and hides only itself. SIGKILL because NFS
+# waits are killable but not interruptible (and RHEL 6 has no `timeout -k`).
+# Line: mount fstype source size used avail inodes inodes_used state read_only
+#   state: mounted, unresponsive (no answer in time) or error (statfs failed);
+#   sizes are empty unless mounted. Zero-size filesystems are left out, and one
+#   filesystem mounted in several places (bind mounts) is reported once at its
+#   shortest path, as df does.
+STAT_TIMEOUT=5
+PSEUDO_FS='^(proc|sysfs|devtmpfs|devpts|tmpfs|ramfs|rootfs|securityfs|cgroup2?|pstore|bpf|efivarfs|autofs|mqueue|hugetlbfs|debugfs|tracefs|configfs|fusectl|selinuxfs|binfmt_misc|rpc_pipefs|nfsd|usbfs|nsfs|squashfs|overlay|iso9660|udf|fuse[.](gvfsd-fuse|portal|lxcfs))$'
+FILESYSTEMS=""
+FS_TMP=$(mktemp -d 2>/dev/null)
+if [ -n "$FS_TMP" ]; then
+	trap 'rm -rf "$FS_TMP"' EXIT
+	# mount fstype source read_only; a later mount on the same point hides the earlier one
+	awk -v skip="$PSEUDO_FS" '
+		function unescape(v) { gsub(/\\040/, " ", v); gsub(/\\011|\\012/, " ", v); return v }
+		# /run/user/UID holds per-login desktop mounts (gvfs, document portal) that root cannot read
+		$3 ~ skip || $1 ~ /^\/dev\/loop/ || $2 ~ /^\/run\/user\// { next }
+		{
+			mp = unescape($2)
+			if (!(mp in row)) order[++n] = mp
+			row[mp] = mp "\t" $3 "\t" unescape($1) "\t" ((("," $4 ",") ~ /,ro,/) ? 1 : 0)
 		}
-	}' <(df_all -T -B1) <(df_all -i))
+		END { for (k = 1; k <= n; k++) print row[order[k]] }' /proc/mounts > "$FS_TMP/mounts"
+	count=0
+	while IFS=$'\t' read -r mp _; do
+		count=$((count + 1))
+		# Output: "b f a S c d" from statfs, "dev N" (to merge bind mounts), then "rc N"
+		{
+			timeout -s KILL "$STAT_TIMEOUT" sh -c 'stat -f -c "%b %f %a %S %c %d" -- "$1" && stat -c "dev %d" -- "$1"' _ "$mp"
+			echo "rc $?"
+		} > "$FS_TMP/$count" 2>/dev/null </dev/null &
+	done < "$FS_TMP/mounts"
+	# Do not `wait`: a process stuck in uninterruptible I/O never exits. Results
+	# missing at the deadline count as unresponsive.
+	deadline=$((SECONDS + STAT_TIMEOUT + 2))
+	while [ "$(cat "$FS_TMP"/[0-9]* 2>/dev/null | grep -c '^rc ')" -lt "$count" ] && [ "$SECONDS" -lt "$deadline" ]; do
+		sleep 0.2
+	done
+	FILESYSTEMS=$(awk -F'\t' -v dir="$FS_TMP" '
+		{
+			f = dir "/" NR; rc = ""; dev = ""; b = ""
+			while ((getline l < f) > 0) {
+				split(l, x, " ")
+				if (x[1] == "rc") rc = x[2]
+				else if (x[1] == "dev") dev = x[2]
+				else if (x[6] != "") { b = x[1]; fr = x[2]; av = x[3]; bs = x[4]; it = x[5]; ifree = x[6] }
+			}
+			close(f)
+			if (rc == "0" && b != "") {
+				if (b == 0) next
+				state = "mounted"
+				sizes = sprintf("%.0f\t%.0f\t%.0f\t%s\t%s", b * bs, (b - fr) * bs, av * bs, it, it - ifree)
+			} else {
+				state = (rc == "" || rc == "137") ? "unresponsive" : "error"
+				sizes = "\t\t\t\t"
+			}
+			key = dev != "" ? "dev " dev : "src " $3
+			if (key in best && length(mp[best[key]]) <= length($1)) next
+			if (!(key in best)) order[++n] = key
+			best[key] = NR; mp[NR] = $1
+			line[NR] = sprintf("fs=%s\t%s\t%s\t%s\t%s\t%s", $1, $2, $3, sizes, state, $4)
+		}
+		END { for (k = 1; k <= n; k++) print line[best[order[k]]] }' "$FS_TMP/mounts")
+fi
+
+# Local disk totals from the mounted local filesystems (network filesystems are
+# shared, so they are left out of a server's total), with df-style units
+REMOTE_FS='^(nfs|nfs4|cifs|smbfs|smb3|lustre|gpfs|ceph|glusterfs|fuse[.](sshfs|glusterfs)|9p|afs)$'
+read -r DISK_USED DISK_TOTAL DISK_PERC < <(printf '%s\n' "$FILESYSTEMS" | awk -F'\t' -v remote="$REMOTE_FS" '
+	function ceil(x) { return x == int(x) ? x : int(x) + 1 }   # df rounds up
+	function human(v,   u, i) {
+		split("K M G T P E", u, " "); v /= 1024; i = 1
+		while (v >= 1024 && i < 6) { v /= 1024; i++ }
+		return v < 10 ? sprintf("%.1f%s", ceil(v * 10) / 10, u[i]) : sprintf("%d%s", ceil(v), u[i])
+	}
+	$9 == "mounted" && $2 !~ remote && $3 !~ /:/ && $3 !~ /^\/\// { size += $4; used += $5; avail += $6; n++ }
+	END { if (n && used + avail > 0) printf "%s %s %d\n", human(used), human(size), ceil(used / (used + avail) * 100) }')
 
 # Per-device I/O counters for whole block devices. Line: device name reads
 # sectors_read ms_reading writes sectors_written ms_writing ms_doing_io (sectors are 512 B)
@@ -313,7 +364,9 @@ fi
 
 if $kv; then
 	{
-		echo "format_version=2"
+		echo "format_version=3"
+		echo "boot_id=$BOOT_ID"
+		echo "uptime_seconds=$UPTIME_SECONDS"
 		echo "architecture=$(clean "$ARCH")"
 		echo "operating_system=$(clean "$OS")"
 		echo "physical_cpus=$PCPU"
@@ -356,6 +409,9 @@ if $kv; then
 		[ -n "$SERVICE_LINES" ] && echo "$SERVICE_LINES"
 		[ -n "$SESSION_LINES" ] && echo "$SESSION_LINES"
 		[ -n "$MOUNT_LINES" ] && echo "$MOUNT_LINES"
+		# Last, so they cover the whole run; the collector compares collected_at with its own clock
+		echo "script_seconds=$SECONDS"
+		echo "collected_at=$(date +%s)"
 	}
 else
 	printf "%-25s: %s\n" "Architecture" "${ARCH}"
@@ -378,6 +434,6 @@ else
 	printf "%s\n" "${SERVICE_LINES}" | awk -F'\t' 'NF {sub("svc=", "", $1); printf "%-25s: %s\n", "Service " $1, $2}'
 	printf "%-25s: cpu %s, memory %s/%s, io %s/%s (some/full, %% of 60 s)\n" "Pressure" \
 		"${PSI_CPU_SOME:-n/a}" "${PSI_MEM_SOME:-n/a}" "${PSI_MEM_FULL:-n/a}" "${PSI_IO_SOME:-n/a}" "${PSI_IO_FULL:-n/a}"
-	printf "%s\n" "${FILESYSTEMS}" | awk -F'\t' 'NF {sub("fs=", "", $1); printf "%-25s: %s %s, %.0f%% used\n", "Filesystem " $1, $2, $3, ($4 > 0 ? $5 / $4 * 100 : 0)}'
+	printf "%s\n" "${FILESYSTEMS}" | awk -F'\t' 'NF {sub("fs=", "", $1); printf "%-25s: %s %s, %s%s\n", "Filesystem " $1, $2, $3, ($9 == "mounted" ? sprintf("%.0f%% used", $4 > 0 ? $5 / $4 * 100 : 0) : $9), ($10 == 1 ? ", read-only" : "")}'
 	printf "%-25s: %s (RX: %s bytes, TX: %s bytes)\n" "Network" "${NET_IFACE}" "${NET_RX_BYTES}" "${NET_TX_BYTES}"
 fi

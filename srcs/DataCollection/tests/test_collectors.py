@@ -2,11 +2,14 @@
 from datetime import datetime
 import os
 from pathlib import Path
+import math
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
@@ -14,13 +17,18 @@ sys.path.insert(0, str(HERE))
 from parsers import (  # noqa: E402
     DISK_NOT_COLLECTED, ParseError, TOP_USERS_COLUMNS, parse_monitoring_data, parse_top_users,
 )
-from rates import disk_rates, network_rates  # noqa: E402
+from rates import NETWORK_COUNTERS, disk_rates, network_rates  # noqa: E402
+
+try:
+    import backend  # noqa: E402  (needs psycopg2 and dotenv: run inside the collector image)
+except ImportError:
+    backend = None
 
 
-def run_script(name, *args, timeout=60):
+def run_script(name, *args, timeout=60, env=None):
     """Run a collector the way BashGetInfo.sh does: script on stdin to `bash -s`."""
     with open(HERE / name) as script:
-        result = subprocess.run(["bash", "-s", "--", *args], stdin=script,
+        result = subprocess.run(["bash", "-s", "--", *args], stdin=script, env=env,
                                 capture_output=True, text=True, timeout=timeout)
     if result.returncode != 0:
         raise AssertionError(f"{name} exited {result.returncode}: {result.stderr}")
@@ -39,13 +47,13 @@ class HostMetricsTests(unittest.TestCase):
         self.assertTrue(metrics["ram_total"].endswith("G"))
 
     def test_empty_values_are_unknown_not_zero(self):
-        metrics = parse_monitoring_data("format_version=2\ncpu_usage_percent=\nnet_rx_bytes=\n")
+        metrics = parse_monitoring_data("format_version=3\ncpu_usage_percent=\nnet_rx_bytes=\n")
         self.assertIsNone(metrics["cpu_usage_percent"])
         self.assertIsNone(metrics["net_rx_bytes"])
         self.assertIsNone(metrics["disk_percentage"])  # key absent entirely
 
     def test_values_may_contain_equals_and_commas(self):
-        metrics = parse_monitoring_data("format_version=2\narchitecture=Linux #1 SMP, a=b\n")
+        metrics = parse_monitoring_data("format_version=3\narchitecture=Linux #1 SMP, a=b\n")
         self.assertEqual(metrics["architecture"], "Linux #1 SMP, a=b")
 
     def test_live_output_has_mounts_devices_and_nics(self):
@@ -87,7 +95,7 @@ class HostMetricsTests(unittest.TestCase):
 
     def test_session_records(self):
         metrics = parse_monitoring_data(
-            "format_version=2\n"
+            "format_version=3\n"
             "sess=vnc\talice\t:3\t10.0.0.5,10.0.0.6\t1791787016\t\t2\n"
             "sess=vnc\tbob\t\t\t1791787016\t\t\n"
             "sess=ssh\tcarol\tpts/1\tlaptop.kunet.ae\t1791787016\t75\t\n"
@@ -102,8 +110,8 @@ class HostMetricsTests(unittest.TestCase):
 
     def test_records_parse_mount_with_spaces_and_unknown_inodes(self):
         metrics = parse_monitoring_data(
-            "format_version=2\n"
-            "fs=/mnt/my data\tvfat\t/dev/sdz1\t1000\t900\t50\t0\t0\n"
+            "format_version=3\n"
+            "fs=/mnt/my data\tvfat\t/dev/sdz1\t1000\t900\t50\t0\t0\tmounted\t1\n"
             "net=eth0\t1\t2\t3\t4\t\t\t0\t0\n"
         )
         fs = metrics["filesystems"][0]
@@ -112,7 +120,7 @@ class HostMetricsTests(unittest.TestCase):
         self.assertIsNone(fs["inode_percent"])
         self.assertIsNone(metrics["network"][0]["rx_errors"])
         with self.assertRaises(ParseError):
-            parse_monitoring_data("format_version=2\nblk=sda\tsda\t1\n")
+            parse_monitoring_data("format_version=3\nblk=sda\tsda\t1\n")
 
     def test_last_boot_is_kernel_boot_time(self):
         # `who -b` under LC_ALL=C has no year, which broke this on RHEL 6
@@ -129,11 +137,63 @@ class HostMetricsTests(unittest.TestCase):
             self.assertEqual(metrics[key], len(users), key)
         self.assertGreaterEqual(metrics["tcp_connections"], 0)
 
+    def test_run_metadata(self):
+        metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        self.assertEqual(metrics["boot_id"], Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        self.assertGreater(metrics["uptime_seconds"], 0)
+        self.assertLess(abs(metrics["collected_at"] - time.time()), 30)
+        self.assertGreaterEqual(metrics["script_seconds"], 0)
+
+    def test_filesystem_states_and_local_totals(self):
+        metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        mounts = {fs["mount_point"]: fs for fs in metrics["filesystems"]}
+        self.assertEqual((mounts["/"]["state"], mounts["/"]["read_only"]), ("mounted", False))
+        self.assertTrue(all(fs["state"] in ("mounted", "unresponsive", "error") for fs in mounts.values()))
+        local = [fs for fs in mounts.values() if fs["state"] == "mounted"
+                 and fs["fstype"] not in ("nfs", "nfs4", "cifs") and ":" not in fs["source"]]
+        used = sum(fs["used_bytes"] for fs in local)
+        avail = sum(fs["avail_bytes"] for fs in local)
+        self.assertEqual(metrics["disk_percentage"], math.ceil(used / (used + avail) * 100))
+
+    def test_hung_or_failing_mount_hides_only_itself(self):
+        with tempfile.TemporaryDirectory() as stub:
+            # A `stat` that hangs (or fails) for "/" only
+            Path(stub, "stat").write_text(
+                '#!/bin/sh\nfor a; do last=$a; done\n'
+                'if [ "$last" = / ]; then [ "$STUB_MODE" = hang ] && sleep 60; exit 1; fi\n'
+                'exec "$REAL_STAT" "$@"\n')
+            os.chmod(Path(stub, "stat"), 0o755)
+            env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}",
+                       REAL_STAT=subprocess.run(["sh", "-c", "command -v stat"], capture_output=True,
+                                                text=True).stdout.strip())
+            for mode, state in (("hang", "unresponsive"), ("fail", "error")):
+                started = time.monotonic()
+                metrics = parse_monitoring_data(run_script(
+                    "mini_monitering.sh", "--kv", "--mounts", "/", env=dict(env, STUB_MODE=mode)))
+                self.assertLess(time.monotonic() - started, 20, mode)
+                mounts = {fs["mount_point"]: fs for fs in metrics["filesystems"]}
+                self.assertEqual(mounts["/"]["state"], state)
+                self.assertIsNone(mounts["/"]["size_bytes"])
+                self.assertIsNone(mounts["/"]["use_percent"])
+                others = [fs for m, fs in mounts.items() if m != "/"]
+                self.assertTrue(all(fs["state"] == "mounted" for fs in others), mode)
+
+    def test_unresponsive_record_has_unknown_sizes(self):
+        fs = parse_monitoring_data(
+            "format_version=3\nfs=/lab\tnfs4\tnas:/lab\t\t\t\t\t\tunresponsive\t1\n"
+        )["filesystems"][0]
+        self.assertEqual((fs["state"], fs["read_only"]), ("unresponsive", True))
+        self.assertIsNone(fs["size_bytes"])
+        self.assertIsNone(fs["use_percent"])
+        self.assertIsNone(fs["inode_percent"])
+
     def test_old_or_unknown_format_is_rejected(self):
         with self.assertRaises(ParseError):
             parse_monitoring_data("Linux,RHEL 9,2,8,1G/2G,50,1T/2T,50%,0.1,0.2,0.3")
         with self.assertRaises(ParseError):
-            parse_monitoring_data("format_version=2\nvirtual_cpus=eight\n")
+            parse_monitoring_data("format_version=3\nvirtual_cpus=eight\n")
+        with self.assertRaises(ParseError):  # format 2 had 8 fs= columns
+            parse_monitoring_data("format_version=2\n")
 
 
 def tsv(**overrides):
@@ -205,6 +265,43 @@ class TopUsersTests(unittest.TestCase):
             parse_top_users("#format=2\n" + tsv() + "\textra")
         with self.assertRaises(ParseError):
             parse_top_users(tsv())
+
+
+class FakeCursor:
+    """Records INSERTs; SELECTs return `previous` rows."""
+    def __init__(self, previous):
+        self.previous, self.inserts = previous, []
+
+    def execute(self, query, params=None):
+        if query.lstrip().startswith("INSERT"):
+            self.inserts.append(params)
+
+    def fetchall(self):
+        return self.previous
+
+
+@unittest.skipIf(backend is None, "backend needs psycopg2 and dotenv (run in the collector image)")
+class BackendTests(unittest.TestCase):
+    NIC = dict(interface="eth0", rx_bytes=2000, tx_bytes=2000, rx_packets=0, tx_packets=0,
+               rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0)
+
+    def store(self, reset):
+        previous = [("eth0", 1000, 1000, 0, 0, 0, 0, 0, 0, 100.0)]  # counters, then seconds ago
+        cursor = FakeCursor(previous)
+        backend.store_counter_rows(cursor, "a", "server_network", "interface", [], NETWORK_COUNTERS,
+                                   network_rates, [dict(self.NIC)], reset=reset)
+        return cursor.inserts[0]
+
+    def test_rates_continue_within_a_boot_and_restart_after_reboot(self):
+        self.assertEqual(self.store(reset=False)["rx_bps"], 10)
+        self.assertIsNone(self.store(reset=True)["rx_bps"])
+
+    def test_clock_skew_from_collected_at(self):
+        ahead = int(time.time()) + 120
+        with unittest.mock.patch.object(backend, "run_remote_script",
+                                        return_value=f"format_version=3\ncollected_at={ahead}\n"):
+            metrics = backend.run_monitoring_script({"name": "a"})
+        self.assertTrue(118 <= metrics["clock_skew_seconds"] <= 121, metrics["clock_skew_seconds"])
 
 
 class RateTests(unittest.TestCase):

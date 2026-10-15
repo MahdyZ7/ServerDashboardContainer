@@ -850,11 +850,16 @@
 
         const fsRows = fs.data.map(f => {
             const inode = f.inode_percent != null ? `${f.inode_percent.toFixed(0)}%` : '—';
+            // Rows from before state was collected have none: treat them as mounted
+            const problem = { unresponsive: 'not responding', error: 'unreadable' }[f.state];
+            const usage = problem
+                ? `<span class="status-badge status-warning"><span class="status-dot"></span>${problem}</span>`
+                : usageBar(f.use_percent, f.use_percent != null ? `${f.use_percent.toFixed(0)}%` : '—');
             return `<tr>
                 <td><strong>${escapeHtml(f.mount_point)}</strong>
-                    <span class="cell-subline" title="${escapeHtml(f.source || '')}">${escapeHtml(f.source || '')}</span></td>
+                    <span class="cell-subline" title="${escapeHtml(f.source || '')}">${escapeHtml(f.source || '')}${f.read_only ? ' · read-only' : ''}</span></td>
                 <td>${escapeHtml(f.fstype || '—')}</td>
-                <td>${usageBar(f.use_percent, f.use_percent != null ? `${f.use_percent.toFixed(0)}%` : '—')}</td>
+                <td>${usage}</td>
                 <td class="cell-numeric">${f.avail_bytes != null ? formatBytes(f.avail_bytes) : '—'}</td>
                 <td class="cell-numeric">${f.size_bytes != null ? formatBytes(f.size_bytes) : '—'}</td>
                 <td class="cell-numeric">${inode}</td>

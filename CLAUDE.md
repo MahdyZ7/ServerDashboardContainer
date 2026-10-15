@@ -25,10 +25,10 @@ The system uses Docker Compose to orchestrate **three services**:
 5. Dashboard frontend (vanilla HTML/CSS/JS + Chart.js) queries API and renders interactive views
 
 ### Database Schema
-- `server_metrics`: System metrics (CPU, RAM, disk usage, connections, users)
+- `server_metrics`: System metrics (CPU, RAM, disk usage, connections, users). `disk_*` totals cover mounted local filesystems only; `boot_id` changes on reboot (disk/network rates restart), `clock_skew_seconds` = server clock minus the collector's
 - `top_users`: Per-user resource consumption data (one row per server+user; `cpu` is percent of ONE logical CPU over a short sample, so 400 = four cores; `disk` NULL = unknown)
 - `top_users_history`: Append-only per-user activity (only rows above the activity thresholds in `backend.py`)
-- `server_filesystems`, `server_disk_io`, `server_network`: Per-mount / per-device / per-interface rows for each collection run; I/O and network rates are averages since the previous run (`srcs/DataCollection/rates.py`)
+- `server_filesystems`, `server_disk_io`, `server_network`: Per-mount / per-device / per-interface rows for each collection run; I/O and network rates are averages since the previous run (`srcs/DataCollection/rates.py`). Filesystem `state` is mounted / unresponsive (no `stat -f` answer in 5 s; sizes NULL) / error, plus `read_only`
 - `server_services`: Per-run service states (active / inactive / failed / missing) per server
 - `server_sessions`, `server_mount_checks`: Per-run open SSH/VNC sessions and required-mount states; rows share the run's `server_metrics` timestamp, so no session rows means none were open
 - `server_collection_status`: one row per server with the latest host-metrics attempt, last success and `last_error` (NULL after a success); the dashboard shows the error for servers that are not reporting
@@ -206,7 +206,7 @@ The unified dashboard (`srcs/Backend/app.py`) provides REST endpoints at `/api/`
 - `GET /api/health` - Health check
 
 ### Actionable Insights (rules in `utils/insights.py`, tests in `tests/test_insights.py`)
-- `GET /api/insights/attention` - Ranked issues with a suggested next step (offline, per-mount fill and inodes with shared NFS reported once, 14-day fill forecast, memory, swap, CPU oversubscription, pressure stalls, saturated disks, NIC errors); thresholds from `PERFORMANCE_THRESHOLDS`
+- `GET /api/insights/attention` - Ranked issues with a suggested next step (offline, per-mount fill and inodes with shared NFS reported once, hung or read-only mounts, recent reboot, clock skew, 14-day fill forecast, memory, swap, CPU oversubscription, pressure stalls, saturated disks, NIC errors); thresholds from `PERFORMANCE_THRESHOLDS`
 - `GET /api/insights/placement` - Servers ranked by free cores (5-min load vs. logical CPUs) and free RAM
 - `GET /api/overview/fleet` - Overview table: every configured server ranked by free capacity (placement order), with CPU/memory/disk, VNC/SSH counts and required-mount state; never-reported servers last
 - `GET /api/users/<username>/footprint` - One account's recorded usage across all servers, plus the licenses it holds (404 if unknown)

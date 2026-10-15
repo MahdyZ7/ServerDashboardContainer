@@ -123,6 +123,45 @@ def test_shared_nfs_export_reported_once():
     assert "mounted on a, b" in items[0]["detail"]
 
 
+def test_hung_export_on_every_server_is_one_critical_item():
+    hung = lambda: dict(mount("/share", None, fstype="nfs4", source="nas:/share"), state="unresponsive")
+    fs = {"a": [hung()], "b": [hung()]}
+    items = build_attention_items([server("a"), server("b")], {}, {}, THRESHOLDS, NOW,
+                                  filesystems_by_server=fs)
+    assert [(i["severity"], i["title"]) for i in items] == [("critical", "Shared /share is not responding")]
+    assert "on a, b." in items[0]["detail"]
+    assert "NFS server" in items[0]["action"]
+
+
+def test_export_hung_on_one_server_points_at_that_server_and_keeps_fill_level():
+    ok = mount("/share", 92, fstype="nfs4", source="nas:/share")
+    hung = dict(mount("/share", None, fstype="nfs4", source="nas:/share"), state="unresponsive")
+    fs = {"a": [hung], "b": [dict(ok, state="mounted")]}
+    items = build_attention_items([server("a"), server("b")], {}, {}, THRESHOLDS, NOW,
+                                  filesystems_by_server=fs)
+    by_title = {i["title"]: i for i in items}
+    assert by_title["Shared /share is not responding"]["severity"] == "warning"
+    assert "still reachable from b" in by_title["Shared /share is not responding"]["detail"]
+    assert "Shared /share is 92% full" in by_title
+
+
+def test_local_mount_hung_or_read_only():
+    fs = {"a": [dict(mount("/data", None), state="unresponsive"),
+                dict(mount("/scratch", 40), state="mounted", read_only=True),
+                dict(mount("/tools", 40, fstype="nfs4", source="nas:/tools"), state="mounted", read_only=True)]}
+    items = build_attention_items([server("a")], {}, {}, THRESHOLDS, NOW, filesystems_by_server=fs)
+    assert sorted((i["severity"], i["title"]) for i in items) == [
+        ("critical", "a /data is not responding"), ("warning", "a /scratch is read-only")]
+
+
+def test_recent_reboot_and_clock_skew():
+    items = build_attention_items([server("a", uptime_seconds=2 * 3600, clock_skew_seconds=-300),
+                                   server("b", uptime_seconds=40 * 86400, clock_skew_seconds=2)],
+                                  {}, {}, THRESHOLDS, NOW)
+    assert sorted((i["severity"], i["title"]) for i in items) == [
+        ("info", "a restarted 2.0 h ago"), ("warning", "a clock is 300 s behind")]
+
+
 def test_inode_exhaustion():
     fs = {"a": [mount("/scratch", 30, inodes=96)]}
     items = build_attention_items([server("a")], {}, {}, THRESHOLDS, NOW, filesystems_by_server=fs)

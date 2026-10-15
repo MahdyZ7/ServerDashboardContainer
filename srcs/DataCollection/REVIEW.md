@@ -340,6 +340,36 @@ expect on the dashboard:
 Tests: a `/proc/mounts` fixture with a hung mount (stubbed `stat`), a `ro`
 remount, and a `boot_id` change across two runs in `rates.py`.
 
+**Status 2026-10-15: implemented and live.** Verified locally (RHEL 9.8), on KSRC2
+(RHEL 6.6) and KSRC4 (RHEL 7.9), then by a collection run on the fleet.
+
+- 2.1/2.5: mounts from `/proc/mounts`, every `stat -f` in parallel under
+  `timeout -s KILL 5`, no `wait` on stragglers, so the filesystem section takes
+  at most ~7 s however many mounts hang; this replaces the separate time budget.
+  Bind mounts are merged by device number (as df does); pseudo filesystems,
+  zero-size filesystems and per-user `/run/user/UID` desktop mounts are skipped.
+  On KSRC2 a stubbed hang of `/` gave `/` unresponsive, the other mounts measured,
+  9 s total, no leftover processes.
+- 2.2: `fs=` gains `state` (mounted / unresponsive / error) and `read_only`; host
+  output is `format_version=3` (TopUsers stays 2). Insights: local mount hung
+  (critical), local block-device filesystem read-only (warning; read-only NFS
+  tool mounts are not flagged), shared export hung on every server (critical,
+  NFS server) or on some (warning, names the servers and those still reaching it).
+- 2.3: `disk_*` totals from mounted local `fs=` rows, rounded up like `df -h`;
+  equal to `df --total` on KSRC2 and locally. `df` is no longer run.
+- 2.4: `boot_id`, `uptime_seconds`, `script_seconds`, `collected_at`; the collector
+  stores `clock_skew_seconds` and restarts disk/network rates when `boot_id`
+  changes. Insights: restarted in the last 24 h (info), clock off by ≥ 60 s
+  (warning). First live result: **KSRC4 is 1371 s behind**.
+- Dashboard: Server Details filesystem table shows "not responding" /
+  "unreadable" and "read-only". The new insight rules need a dashboard restart
+  (`make restart-service SERVICE=dashboard`); the collector picks up changes on
+  its next run.
+- Incident: the 11:00 run on 2026-10-15 fell between the script and parser edits
+  (fs= field count mismatch) and stored nothing; a manual run at 11:05 restored
+  collection. Next time, change parser-side code first or work on a copy, since
+  the container bind-mounts the working tree.
+
 ## Phase 3 — Hardware and disk health
 
 | Task | Change |

@@ -1,4 +1,5 @@
-"""Parsers for the collector scripts' machine output (format version 2).
+"""Parsers for the collector scripts' machine output (host metrics format 3,
+per-user format 2).
 
 Empty fields mean "not measured" and become None, never 0, so the database and
 dashboard can tell a missing reading from a genuine zero.
@@ -6,7 +7,8 @@ dashboard can tell a missing reading from a genuine zero.
 from datetime import datetime
 from typing import Dict, List, Optional
 
-FORMAT_VERSION = "2"
+FORMAT_VERSION = "2"       # TopUsers.sh
+HOST_FORMAT_VERSION = "3"  # mini_monitering.sh: fs= gained state and read_only, run metadata keys
 
 # Sentinel for a disk scan that did not run or did not finish: keep the stored value
 DISK_NOT_COLLECTED = object()
@@ -70,13 +72,20 @@ SERVER_METRIC_TYPES = {
     "psi_memory_full_avg60": _float,
     "psi_io_some_avg60": _float,
     "psi_io_full_avg60": _float,
+    # Run metadata: boot_id changes on every boot; collected_at is the server's
+    # clock (epoch) at the end of the run, compared with the collector's clock
+    "boot_id": _str,
+    "uptime_seconds": _int,
+    "script_seconds": _int,
+    "collected_at": _int,
 }
 
 # Repeated records in the key=value output: key -> (result list name, TSV columns).
 # The first column is text, the rest are integer counters (empty = unknown).
 RECORD_TYPES = {
+    # state: mounted, unresponsive or error (sizes empty unless mounted); read_only 0/1
     "fs": ("filesystems", ["mount_point", "fstype", "source", "size_bytes", "used_bytes",
-                           "avail_bytes", "inodes_total", "inodes_used"]),
+                           "avail_bytes", "inodes_total", "inodes_used", "state", "read_only"]),
     "blk": ("block_devices", ["device", "name", "reads", "sectors_read", "ms_reading", "writes",
                               "sectors_written", "ms_writing", "ms_doing_io"]),
     "net": ("network", ["interface", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
@@ -109,9 +118,9 @@ def parse_monitoring_data(data: str) -> Dict:
         else:
             raw[key] = value.strip()
 
-    if raw.get("format_version") != FORMAT_VERSION:
+    if raw.get("format_version") != HOST_FORMAT_VERSION:
         raise ParseError(
-            f"expected format_version={FORMAT_VERSION}, got {raw.get('format_version')!r}"
+            f"expected format_version={HOST_FORMAT_VERSION}, got {raw.get('format_version')!r}"
         )
 
     metrics = {}
@@ -135,6 +144,7 @@ def _parse_record(key: str, value: str, columns: List[str]) -> Dict:
         except ValueError as e:
             raise ParseError(f"{key}= record: bad {column} {field!r}") from e
     if key == "fs":
+        record["read_only"] = bool(record["read_only"])
         used, avail, inodes, iused = (record[c] for c in ("used_bytes", "avail_bytes", "inodes_total", "inodes_used"))
         # Same basis as df's Use%: space reserved for root counts as unavailable
         record["use_percent"] = round(used / (used + avail) * 100, 1) if used is not None and avail and used + avail else None
