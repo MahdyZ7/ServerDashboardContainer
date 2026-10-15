@@ -1,0 +1,4 @@
+# SMART summary for the server dashboard (read-only; see Docs/Project-Overview/DISK_HEALTH.md)
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+17 * * * * root /usr/local/sbin/disk-health >/dev/null 2>>/var/log/disk-health.log

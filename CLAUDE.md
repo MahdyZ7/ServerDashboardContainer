@@ -30,6 +30,7 @@ The system uses Docker Compose to orchestrate **three services**:
 - `top_users_history`: Append-only per-user activity (only rows above the activity thresholds in `backend.py`)
 - `server_filesystems`, `server_disk_io`, `server_network`: Per-mount / per-device / per-interface rows for each collection run; I/O and network rates are averages since the previous run (`srcs/DataCollection/rates.py`). Filesystem `state` is mounted / unresponsive (no `stat -f` answer in 5 s; sizes NULL) / error, plus `read_only`
 - `server_md_arrays`, `server_disk_state`, `server_fs_errors`, `server_temperatures`: per-run hardware health read without root (software RAID incl. Intel RST, kernel disk state and `ioerr_cnt` growth, ext4 superblock error counts, hottest sensor per hwmon chip); `server_metrics.ecc_*` / `cpu_throttle_*` hold since-boot counters and their growth since the previous run
+- `server_disk_health`: SMART summary per disk (by serial) from the root `disk-health` cron cache on physical servers (`srcs/DataCollection/host/`, install in `Docs/Project-Overview/DISK_HEALTH.md`); one row per disk per hourly cache rewrite, lifetime counters; `server_metrics.smart_cache_age_seconds` is NULL where it is not installed
 - `server_services`: Per-run service states (active / inactive / failed / missing) per server
 - `server_sessions`, `server_mount_checks`: Per-run open SSH/VNC sessions and required-mount states; rows share the run's `server_metrics` timestamp, so no session rows means none were open
 - `server_collection_status`: one row per server with the latest host-metrics attempt, last success and `last_error` (NULL after a success); the dashboard shows the error for servers that are not reporting
@@ -43,7 +44,7 @@ The dashboard is a unified Flask application (`srcs/Backend/app.py`) combining A
 ### Backend Structure
 - **`app.py`** - Application factory with all API endpoints and error handlers
 - **`flask_config.py`** - KU brand colors, dashboard config, fonts, thresholds
-- **`blueprints/dashboard.py`** - Dashboard page routes (5 tabs). Server Details has a per-machine detail section (mounts, disks, network, services); User Activity opens a user detail drawer (per-server usage, licenses, activity history) from a username
+- **`blueprints/dashboard.py`** - Dashboard page routes (5 tabs). Server Details has a per-machine detail section (mounts, disks, network, services, software RAID, SMART disk health); User Activity opens a user detail drawer (per-server usage, licenses, activity history) from a username
 - **Server pages** - `/server/<name|host|ip>` (`templates/server/index.html`, `static/js/server.js`, `static/css/server.css`, rules in `utils/server_page.py`): one tab per server with free CPU/RAM, required mounts, VNC desktops, SSH logins and top users. Both page types share one navbar, `templates/partials/nav.html` (section tabs + a "Servers" menu, `static/js/servers-menu.js`); on server pages the tabs are links back to the dashboard sections and "Servers" is the active item. The menu sits outside the scrolling `.tabs-nav` so it is not clipped; its items use `.server-link`, not `.tab-button`, which `tabs.js` binds. Each server's port 80 redirects to its page (not KSRC7, which hosts the dashboard). Setup: `Docs/Project-Overview/SERVER_PAGES.md`
 
 ### Frontend Structure (Vanilla HTML/CSS/JS)
@@ -207,12 +208,12 @@ The unified dashboard (`srcs/Backend/app.py`) provides REST endpoints at `/api/`
 - `GET /api/health` - Health check
 
 ### Actionable Insights (rules in `utils/insights.py`, tests in `tests/test_insights.py`)
-- `GET /api/insights/attention` - Ranked issues with a suggested next step (offline, per-mount fill and inodes with shared NFS reported once, hung or read-only mounts, recent reboot, clock skew, degraded RAID, offline disks, ext4 errors, ECC errors, throttling, hot sensors, 14-day fill forecast, memory, swap, CPU oversubscription, pressure stalls, saturated disks, NIC errors); thresholds from `PERFORMANCE_THRESHOLDS`
+- `GET /api/insights/attention` - Ranked issues with a suggested next step (offline, per-mount fill and inodes with shared NFS reported once, hung or read-only mounts, recent reboot, clock skew, degraded RAID, offline disks, SMART failing / degrading / worn / hot disks and stale SMART data, ext4 errors, ECC errors, throttling, hot sensors, 14-day fill forecast, memory, swap, CPU oversubscription, pressure stalls, saturated disks, NIC errors); thresholds from `PERFORMANCE_THRESHOLDS`
 - `GET /api/insights/placement` - Servers ranked by free cores (5-min load vs. logical CPUs) and free RAM
 - `GET /api/overview/fleet` - Overview table: every configured server ranked by free capacity (placement order), with CPU/memory/disk, VNC/SSH counts and required-mount state; never-reported servers last
 - `GET /api/users/<username>/footprint` - One account's recorded usage across all servers, plus the licenses it holds (404 if unknown)
 - `GET /api/users/<username>/history/<hours>` - When and where an account was active (default 24 h, max 90 days)
-- `GET /api/servers/<server_name>/filesystems|disk-io|network|services|raid|disks|fs-errors|temperatures` - Latest per-mount, per-device, per-interface, per-service or hardware-health rows
+- `GET /api/servers/<server_name>/filesystems|disk-io|network|services|raid|disks|fs-errors|temperatures|disk-health` - Latest per-mount, per-device, per-interface, per-service or hardware-health rows (`disk-health` adds 7-day-old counters as `*_before`)
 - `GET /api/servers/<name|host|ip>/summary` - Everything a server page shows (capacity, mounts, sessions, top users) from the latest run
 - `GET /api/licenses/summary` - Per-vendor query status, validity (expiry dates, from the license file, even with nothing checked out) and features in use with holders
 - `GET /api/licenses/history/<feature>?hours=24&vendor=` - In-use count over time for one feature

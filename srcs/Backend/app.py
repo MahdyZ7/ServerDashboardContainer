@@ -585,6 +585,30 @@ def create_app(config_class=Config):
             ORDER BY d.server_name, d.id
         """, (server_name,) if server_name else None)
 
+    def _disk_health_rows(cursor, server_name=None):
+        """Latest SMART row per disk (by serial) seen in the last day, with the
+        oldest values from the last 7 days as *_before for growth checks."""
+        cursor.execute("SELECT to_regclass('server_disk_health')")
+        if cursor.fetchone()[0] is None:
+            return []
+        where = "AND server_name = %s" if server_name else ""
+        return _fetch_dicts(cursor, f"""
+            SELECT l.*, o.reallocated AS reallocated_before, o.pending AS pending_before,
+                   o.media_errors AS media_errors_before, o.crc_errors AS crc_errors_before,
+                   o.observed_at AS before_at
+            FROM (SELECT DISTINCT ON (server_name, COALESCE(serial, device)) * FROM server_disk_health
+                  WHERE observed_at > NOW() - INTERVAL '1 day' {where}
+                  ORDER BY server_name, COALESCE(serial, device), observed_at DESC) l
+            LEFT JOIN (SELECT DISTINCT ON (server_name, COALESCE(serial, device))
+                              server_name, COALESCE(serial, device) AS disk_key,
+                              reallocated, pending, media_errors, crc_errors, observed_at
+                       FROM server_disk_health
+                       WHERE observed_at > NOW() - INTERVAL '7 days' {where}
+                       ORDER BY server_name, COALESCE(serial, device), observed_at) o
+              ON o.server_name = l.server_name AND o.disk_key = COALESCE(l.serial, l.device)
+            ORDER BY l.server_name, l.device
+        """, (server_name, server_name) if server_name else None)
+
     def _group_by_server(rows):
         grouped = {}
         for row in rows:
@@ -682,6 +706,7 @@ def create_app(config_class=Config):
                 disk_states_by_server=details["disks"],
                 fs_errors_by_server=details["fs-errors"],
                 temperatures_by_server=details["temperatures"],
+                disk_health_by_server=_group_by_server(_disk_health_rows(cursor)),
                 collection_errors=_collection_errors(cursor),
             ) + build_license_items(*_current_licenses(cursor), now,
                                     validity=_license_validity(cursor, now.date()))
@@ -803,10 +828,10 @@ def create_app(config_class=Config):
             if conn:
                 conn.close()
 
-    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures):detail>", methods=["GET"])
+    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures, 'disk-health'):detail>", methods=["GET"])
     def get_server_detail(server_name, detail):
         """Latest per-mount, per-device, per-interface, per-service or hardware-health
-        (RAID, disk state, ext4 errors, temperatures) rows for one server.
+        (RAID, disk state, ext4 errors, temperatures, SMART) rows for one server.
 
         Disk I/O and network rates are averages since the previous collection run.
         """
@@ -815,7 +840,8 @@ def create_app(config_class=Config):
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
-            rows = [_jsonable(r) for r in _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name)]
+            rows = [_jsonable(r) for r in (_disk_health_rows(cursor, server_name) if detail == "disk-health"
+                                           else _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name))]
             return jsonify({
                 "success": True,
                 "data": rows,

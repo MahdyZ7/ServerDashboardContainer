@@ -422,6 +422,18 @@ ECC_UE=$(sum_files /sys/devices/system/edac/mc/mc[0-9]*/ue_count)
 THROTTLE=$(sum_files /sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/core_throttle_count \
 	/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/package_throttle_count)
 
+# SMART summary cached by the root disk-health cron job (host/disk-health); no file =
+# feature not installed. Records pass through only for a cache format this script knows.
+SMART_CACHE=${SMART_CACHE:-/var/lib/server-monitor/disk-health.tsv}
+SMART_FORMAT="" SMART_WRITTEN="" SMART_AGE="" SMART_LINES=""
+if [ -r "$SMART_CACHE" ]; then
+	read -r SMART_FORMAT SMART_WRITTEN < <(awk 'NR == 1 && /^#disk-health / {
+		for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+		print v["format"], v["written_at"] }' "$SMART_CACHE")
+	[[ $SMART_WRITTEN =~ ^[0-9]+$ ]] && SMART_AGE=$(( $(date +%s) - SMART_WRITTEN ))
+	[ "$SMART_FORMAT" = 1 ] && SMART_LINES=$(awk -F'\t' 'NR > 1 && /^smart=/ && NF == 21' "$SMART_CACHE")
+fi
+
 # Cumulative RX/TX counters of the default-route interface
 NET_IFACE=$(ip route get 8.8.8.8 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i+1); exit}}')
 if [ -z "$NET_IFACE" ]; then
@@ -488,6 +500,10 @@ if $kv; then
 		[ -n "$DISK_STATES" ] && echo "$DISK_STATES"
 		[ -n "$FS_ERRORS" ] && echo "$FS_ERRORS"
 		[ -n "$TEMPERATURES" ] && echo "$TEMPERATURES"
+		echo "smart_cache_format=$SMART_FORMAT"
+		echo "smart_cache_written_at=$SMART_WRITTEN"
+		echo "smart_cache_age_seconds=$SMART_AGE"
+		[ -n "$SMART_LINES" ] && echo "$SMART_LINES"
 		# Last, so they cover the whole run; the collector compares collected_at with its own clock
 		echo "script_seconds=$SECONDS"
 		echo "collected_at=$(date +%s)"
@@ -518,6 +534,7 @@ else
 	printf "%s\n" "${DISK_STATES}" | awk -F'\t' 'NF {sub("hwdisk=", "", $1); printf "%-25s: %s, %s, io errors %s\n", "Disk " $1, $2, $3, $4}'
 	printf "%s\n" "${FS_ERRORS}" | awk -F'\t' 'NF {sub("fserr=", "", $1); printf "%-25s: %s errors\n", "ext4 " $2, $3}'
 	printf "%s\n" "${TEMPERATURES}" | awk -F'\t' 'NF {printf "%-25s: %.1f C (limit %s)\n", "Temp " $2 " " $3, $4 / 1000, ($5 != "" ? $5 / 1000 " C" : "n/a")}'
+	printf "%s\n" "${SMART_LINES}" | awk -F'\t' 'NF {sub("smart=", "", $1); printf "%-25s: %s, %s, %s h on, %s C\n", "SMART " $1, $3, $8, $10, $9}'
 	printf "%-25s: ECC %s corrected, %s uncorrected; %s CPU throttle events\n" "Hardware" "${ECC_CE:-n/a}" "${ECC_UE:-n/a}" "${THROTTLE:-n/a}"
 	printf "%-25s: %s (RX: %s bytes, TX: %s bytes)\n" "Network" "${NET_IFACE}" "${NET_RX_BYTES}" "${NET_TX_BYTES}"
 fi

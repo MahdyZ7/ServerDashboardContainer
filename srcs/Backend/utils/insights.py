@@ -38,6 +38,16 @@ CLOCK_SKEW_WARNING = 60
 TEMP_MARGIN_C = 10
 # Disk states that mean the device is working (SCSI/SATA "running", NVMe "live")
 DISK_OK_STATES = {"running", "live"}
+# SMART cache (root disk-health job, hourly) older than this means the job stopped
+SMART_CACHE_STALE_SECONDS = 3 * 3600
+# SSD / NVMe rated endurance used, percent
+DISK_WEAR_WARNING = 80
+# Drive temperatures, degrees C: spinning disks age fast above ~55; flash tolerates more
+HDD_TEMP_WARNING, HDD_TEMP_CRITICAL = 55, 60
+SSD_TEMP_WARNING, SSD_TEMP_CRITICAL = 70, 80
+# Counters whose growth over the comparison window (7 days) is a warning
+SMART_GROWTH_COUNTERS = {"reallocated": "reallocated sectors", "pending": "unreadable sectors",
+                         "media_errors": "media errors", "crc_errors": "link (CRC) errors"}
 
 _SIZE_UNITS = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
 
@@ -89,6 +99,7 @@ def build_attention_items(
     disk_states_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     fs_errors_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     temperatures_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    disk_health_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Produce a ranked list of issues, each with a concrete next step.
@@ -262,6 +273,7 @@ def build_attention_items(
                         (disk_states_by_server or {}).get(name, []),
                         (fs_errors_by_server or {}).get(name, []),
                         (temperatures_by_server or {}).get(name, []))
+        _disk_health_items(add, name, s, (disk_health_by_server or {}).get(name, []))
 
         # Memory pressure
         ram = _num(s.get("ram_percentage"))
@@ -464,6 +476,83 @@ def _hardware_items(add, server: str, s: Dict[str, Any], raids: List[Dict[str, A
                 f"Limit {limit:.0f} °C; hardware throttles or shuts down near it.",
                 "Check fans, airflow and the room temperature.",
                 sensor=label, temp_c=temp, limit_c=limit)
+
+
+def _smart_findings(d: Dict[str, Any]) -> List[tuple]:
+    """(severity, headline, detail, action) for each problem on one disk, worst first."""
+    found = []
+    replace = ("Back up its data and replace the disk" + (f" (serial {d['serial']})" if d.get("serial") else "")
+               + "; if it belongs to a RAID array, do not add it back.")
+    status = int(_num(d.get("exit_status")))
+    if d.get("health") == "failed" or status & 8:
+        found.append(("critical", "is failing", "SMART reports the disk as failing", replace))
+    if status & 16:
+        found.append(("critical", "is failing", "a pre-failure attribute has reached its threshold", replace))
+    for key, text in (("pending", "sectors cannot be read (pending)"),
+                      ("offline_uncorrectable", "sectors are uncorrectable"),
+                      ("media_errors", "media errors")):
+        n = _num(d.get(key))
+        if n > 0:
+            found.append(("critical", "is failing", f"{n:.0f} {text}", replace))
+    spare, threshold = d.get("available_spare"), d.get("spare_threshold")
+    if spare is not None and threshold and _num(spare) < _num(threshold):
+        found.append(("critical", "is out of spare blocks",
+                      f"spare blocks at {_num(spare):.0f}% (threshold {_num(threshold):.0f}%)", replace))
+
+    for key, text in SMART_GROWTH_COUNTERS.items():
+        before, now = d.get(f"{key}_before"), d.get(key)
+        if before is not None and now is not None and _num(now) > _num(before):
+            action = ("Reseat or replace the SATA/SAS cable and check the port."
+                      if key == "crc_errors" else "Plan a replacement; check it again in a few days.")
+            found.append(("warning", "is degrading", f"{_num(now) - _num(before):.0f} new {text} in the last 7 days",
+                          action))
+    for key, text in (("reallocated", "sectors already reallocated"),
+                      ("reported_uncorrect", "errors the disk could not correct")):
+        n = _num(d.get(key))
+        if n > 0:
+            found.append(("warning", "shows wear", f"{n:.0f} {text}",
+                          "Plan a replacement and keep a current backup of its data."))
+    if status & 128:
+        found.append(("warning", "failed a self-test", "its self-test log records a failure",
+                      "Run smartctl -a on it to see the failed test and plan a replacement."))
+
+    used = d.get("percentage_used")
+    if used is not None and _num(used) >= DISK_WEAR_WARNING:
+        found.append(("critical" if _num(used) >= 100 else "warning", "is worn out" if _num(used) >= 100 else "is wearing out",
+                      f"{_num(used):.0f}% of its rated write endurance used",
+                      "Plan a replacement; move write-heavy scratch data off it."))
+    temp = d.get("temperature_c")
+    if temp is not None:
+        flash = d.get("protocol") == "nvme" or d.get("rotation_rpm") == 0
+        warn, crit = (SSD_TEMP_WARNING, SSD_TEMP_CRITICAL) if flash else (HDD_TEMP_WARNING, HDD_TEMP_CRITICAL)
+        if _num(temp) >= warn:
+            found.append(("critical" if _num(temp) >= crit else "warning", "is running hot",
+                          f"temperature {_num(temp):.0f} °C (limit {warn} °C)",
+                          "Check the case fans and airflow around the drive bays."))
+    found.sort(key=lambda f: SEVERITY_ORDER[f[0]])
+    return found
+
+
+def _disk_health_items(add, server: str, s: Dict[str, Any], disks: List[Dict[str, Any]]) -> None:
+    """One item per disk with SMART problems, and one if the SMART cache went stale."""
+    age = s.get("smart_cache_age_seconds")
+    if age is not None and _num(age) > SMART_CACHE_STALE_SECONDS:
+        add("warning", "hardware", server, f"{server} disk health data is {_num(age) / 3600:.0f} h old",
+            "The hourly disk-health job has stopped updating, so SMART problems would go unnoticed.",
+            "Check /etc/cron.d/disk-health and run /usr/local/sbin/disk-health by hand as root.",
+            smart_cache_age_seconds=_num(age))
+    for d in disks:
+        findings = _smart_findings(d)
+        if not findings:
+            continue
+        severity, headline, _, action = findings[0]
+        hours = d.get("power_on_hours")
+        about = ", ".join(x for x in (
+            d.get("model"),
+            f"{_num(hours) / 8766:.1f} years powered on" if hours is not None else None) if x)
+        add(severity, "hardware", server, f"{server} disk {d['device']} {headline}",
+            (f"{about}: " if about else "") + "; ".join(f[2] for f in findings) + ".",
+            action, device=d["device"], serial=d.get("serial"), problems=[f[2] for f in findings])
 
 
 def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:

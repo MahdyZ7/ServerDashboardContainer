@@ -83,6 +83,10 @@ SERVER_METRIC_TYPES = {
     "ecc_corrected": _int,
     "ecc_uncorrected": _int,
     "cpu_throttle_events": _int,
+    # SMART cache written by the root disk-health job; all empty when it is not installed
+    "smart_cache_format": _str,
+    "smart_cache_written_at": _int,
+    "smart_cache_age_seconds": _int,
 }
 
 # Repeated records in the key=value output: key -> (result list name, TSV columns).
@@ -112,10 +116,17 @@ RECORD_TYPES = {
     "fserr": ("fs_errors", ["device", "name", "errors_count", "first_error_epoch", "last_error_epoch"]),
     # Hottest sensor per hwmon chip, millidegrees C; limit = the chip's crit (else max) value
     "temp": ("temperatures", ["sensor_id", "chip", "sensor", "temp_mc", "limit_mc"]),
+    # One disk from the disk-health cache (host/disk-health documents the columns);
+    # health: passed, failed, standby, unsupported or unknown; exit_status: smartctl bitmask
+    "smart": ("disk_health", ["device", "protocol", "model", "serial", "capacity_bytes", "rotation_rpm",
+                              "exit_status", "health", "temperature_c", "power_on_hours", "power_cycles",
+                              "reallocated", "pending", "offline_uncorrectable", "reported_uncorrect",
+                              "crc_errors", "media_errors", "percentage_used", "available_spare",
+                              "spare_threshold", "data_written_bytes"]),
 }
 # Columns besides the first that hold text rather than numbers
 TEXT_COLUMNS = {"fstype", "source", "name", "state", "username", "session", "remote_host", "mount_point",
-                "level", "sync_action", "model", "chip", "sensor"}
+                "level", "sync_action", "model", "chip", "sensor", "protocol", "serial", "health"}
 FLOAT_COLUMNS = {"sync_percent"}
 
 

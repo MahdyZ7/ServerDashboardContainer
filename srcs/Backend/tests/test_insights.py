@@ -341,3 +341,60 @@ def test_temperatures_against_the_sensor_limit():
     items = _hardware(temperatures_by_server=temps)
     assert [(i["severity"], i["metric"]["sensor"]) for i in items] == [
         ("critical", "hwmon0"), ("warning", "coretemp Package id 1")]
+
+
+def _disk(**overrides):
+    d = {"device": "sda", "protocol": "ata", "model": "WDC WD2003FZEX", "serial": "WD-1", "rotation_rpm": 7200,
+         "exit_status": 0, "health": "passed", "temperature_c": 40, "power_on_hours": 69986,
+         "reallocated": 0, "pending": 0, "offline_uncorrectable": 0, "reported_uncorrect": None,
+         "crc_errors": 0, "media_errors": None, "percentage_used": None, "available_spare": None,
+         "spare_threshold": None, "reallocated_before": 0, "pending_before": 0,
+         "media_errors_before": None, "crc_errors_before": 0}
+    d.update(overrides)
+    return d
+
+
+def test_healthy_disks_and_stale_smart_cache():
+    assert _hardware(disk_health_by_server=[_disk(), _disk(device="nvme0", protocol="nvme", rotation_rpm=0,
+                                                          percentage_used=9, available_spare=100,
+                                                          spare_threshold=5, media_errors=0)]) == []
+    items = _hardware(metrics={"smart_cache_age_seconds": 5 * 3600})
+    assert [(i["severity"], i["title"]) for i in items] == [("warning", "A disk health data is 5 h old")]
+
+
+def test_disk_with_pending_sectors_is_failing_even_when_smart_passes():
+    # KSRC2 sde as recorded: overall PASSED, but thousands of unreadable sectors
+    d = _disk(exit_status=192, reallocated=7691, pending=5677, offline_uncorrectable=5677,
+              reported_uncorrect=8076, power_on_hours=21404, model="ST2000DM001-1CH164", serial="W1")
+    items = _hardware(disk_health_by_server=[d])
+    assert len(items) == 1
+    item = items[0]
+    assert (item["severity"], item["title"]) == ("critical", "A disk sda is failing")
+    assert "5677 sectors cannot be read (pending)" in item["detail"]
+    assert "7691 sectors already reallocated" in item["detail"]
+    assert "self-test" in item["detail"]
+    assert "2.4 years powered on" in item["detail"]
+    assert "serial W1" in item["action"] and "do not add it back" in item["action"]
+
+
+def test_growth_wear_spare_and_temperature():
+    grew = _disk(reallocated=12, reallocated_before=4)
+    item = _hardware(disk_health_by_server=[grew])[0]
+    assert item["severity"] == "warning" and "8 new reallocated sectors in the last 7 days" in item["detail"]
+
+    crc = _disk(crc_errors=30, crc_errors_before=2)
+    assert "cable" in _hardware(disk_health_by_server=[crc])[0]["action"]
+
+    nvme = dict(protocol="nvme", rotation_rpm=0, media_errors=0, available_spare=100, spare_threshold=10)
+    assert _hardware(disk_health_by_server=[_disk(**nvme, percentage_used=85)])[0]["severity"] == "warning"
+    assert _hardware(disk_health_by_server=[_disk(**dict(nvme, available_spare=5))])[0]["severity"] == "critical"
+    # Flash runs warmer than spinning disks before it matters
+    assert _hardware(disk_health_by_server=[_disk(**nvme, temperature_c=60)]) == []
+    hot = _hardware(disk_health_by_server=[_disk(temperature_c=58)])[0]
+    assert (hot["severity"], hot["title"]) == ("warning", "A disk sda is running hot")
+
+
+def test_standby_and_unsupported_disks_are_quiet():
+    quiet = [_disk(health="standby", exit_status=2, temperature_c=None),
+             _disk(device="sdb", health="unsupported", exit_status=4, temperature_c=None, power_on_hours=None)]
+    assert _hardware(disk_health_by_server=quiet) == []

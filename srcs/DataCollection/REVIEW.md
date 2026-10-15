@@ -409,6 +409,27 @@ the live hosts:
 - No UI yet: the rows are at `/api/servers/<name>/raid|disks|fs-errors|temperatures`
   and the issues in Needs attention; the per-disk table (3.6) comes with SMART.
 
+**Status 2026-10-15: part B (3.2–3.6) implemented; not yet installed on any server.**
+Fleet: KSRC1–7 are physical (Dell Precision, Intel AHCI / RST), ku1rpaaxv007 and
+ku1rpaaxv016 are VMs. No hardware RAID controller, so `--scan-open` reaches
+every disk, NVMe included (KSRC6). smartmontools: 5.43 on KSRC1/2 (RHEL 6),
+7.0 on KSRC4/6, 7.2 on KSRC7. Differences from the plan:
+
+- The cache is TSV `smart=` records (header `#disk-health format=1 written_at=…`),
+  not JSON: the root job parses `smartctl -a` text, which reads the same on
+  5.43 and 7.x, so there is one code path and no JSON parser is needed on RHEL 6.
+  `mini_monitering.sh` passes the records through only for a format it knows.
+- Stored once per cache rewrite (`cache_written_epoch`), not every 15-min run;
+  `observed_at` uses the database clock minus the cache age. Growth checks
+  compare with the oldest row of the last 7 days (`*_before`), since the
+  counters are lifetime values.
+- `-n standby`: sleeping disks are not woken and report `standby`.
+- Test runs as root on KSRC2, KSRC4 and KSRC6 (output to a temp file, removed):
+  0.2–12 s per host. **KSRC2 sde, the disk missing from md126, is failing**:
+  SMART says PASSED, but 7,691 reallocated, 5,677 pending / offline
+  uncorrectable, 8,076 reported uncorrectable, a failed extended self-test.
+- Fixtures in `tests/fixtures/smartctl/` are real output with serials removed.
+
 ## Phase 4 — Better per-user accounting
 
 | Task | Finding | Change |

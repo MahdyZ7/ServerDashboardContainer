@@ -34,7 +34,8 @@ RETENTION_TABLES = ["server_metrics", "top_users", "top_users_history",
                     "server_filesystems", "server_disk_io", "server_network",
                     "license_snapshots", "license_usage_history", "license_checkouts",
                     "server_services", "server_sessions", "server_mount_checks",
-                    "server_md_arrays", "server_disk_state", "server_fs_errors", "server_temperatures"]
+                    "server_md_arrays", "server_disk_state", "server_fs_errors", "server_temperatures",
+                    "server_disk_health"]
 # Services whose state is checked on every server (space separated)
 MONITORED_SERVICES: str = os.getenv("MONITORED_SERVICES", "sshd crond")
 # Filesystems that must be mounted on every server, by mount point or export name
@@ -171,6 +172,7 @@ def init_db():
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS cpu_throttle_events BIGINT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS ecc_corrected_delta BIGINT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS cpu_throttle_delta BIGINT",
+        "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS smart_cache_age_seconds INT",
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS state VARCHAR(16)",
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS read_only BOOLEAN",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS io_read_bytes BIGINT DEFAULT 0",
@@ -358,6 +360,38 @@ def init_db():
 			temp_c NUMERIC(5,1),
 			limit_c NUMERIC(5,1)
 		)""",
+        # SMART summary per disk from the root disk-health cache; one row per disk each
+        # time the cache is rewritten (hourly), not every run. Counters are lifetime values.
+        """
+		CREATE TABLE IF NOT EXISTS server_disk_health (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			observed_at TIMESTAMP,
+			cache_written_epoch BIGINT,
+			device VARCHAR(64),
+			protocol VARCHAR(8),
+			model VARCHAR(255),
+			serial VARCHAR(128),
+			capacity_bytes BIGINT,
+			rotation_rpm INT,
+			exit_status INT,
+			health VARCHAR(16),
+			temperature_c INT,
+			power_on_hours BIGINT,
+			power_cycles BIGINT,
+			reallocated BIGINT,
+			pending BIGINT,
+			offline_uncorrectable BIGINT,
+			reported_uncorrect BIGINT,
+			crc_errors BIGINT,
+			media_errors BIGINT,
+			percentage_used INT,
+			available_spare INT,
+			spare_threshold INT,
+			data_written_bytes BIGINT
+		)""",
+        "CREATE INDEX IF NOT EXISTS idx_server_disk_health_serial_time ON server_disk_health (server_name, serial, observed_at)",
         "CREATE INDEX IF NOT EXISTS idx_server_md_arrays_server_time ON server_md_arrays (server_name, timestamp)",
         "CREATE INDEX IF NOT EXISTS idx_server_disk_state_device_time ON server_disk_state (server_name, device, timestamp)",
         "CREATE INDEX IF NOT EXISTS idx_server_fs_errors_server_time ON server_fs_errors (server_name, timestamp)",
@@ -620,7 +654,8 @@ def store_metrics(metrics: Dict):
 		procs_running, procs_blocked, procs_zombie, psi_cpu_some_avg60, psi_memory_some_avg60,
 		psi_memory_full_avg60, psi_io_some_avg60, psi_io_full_avg60,
 		boot_id, uptime_seconds, script_seconds, clock_skew_seconds,
-		ecc_corrected, ecc_uncorrected, cpu_throttle_events, ecc_corrected_delta, cpu_throttle_delta
+		ecc_corrected, ecc_uncorrected, cpu_throttle_events, ecc_corrected_delta, cpu_throttle_delta,
+		smart_cache_age_seconds
 	) VALUES (
 		%(server_name)s, %(architecture)s, %(operating_system)s, %(physical_cpus)s, %(virtual_cpus)s,
 		%(ram_used)s, %(ram_total)s, %(ram_percentage)s, %(disk_used)s, %(disk_total)s,
@@ -632,7 +667,8 @@ def store_metrics(metrics: Dict):
 		%(procs_running)s, %(procs_blocked)s, %(procs_zombie)s, %(psi_cpu_some_avg60)s, %(psi_memory_some_avg60)s,
 		%(psi_memory_full_avg60)s, %(psi_io_some_avg60)s, %(psi_io_full_avg60)s,
 		%(boot_id)s, %(uptime_seconds)s, %(script_seconds)s, %(clock_skew_seconds)s,
-		%(ecc_corrected)s, %(ecc_uncorrected)s, %(cpu_throttle_events)s, %(ecc_corrected_delta)s, %(cpu_throttle_delta)s
+		%(ecc_corrected)s, %(ecc_uncorrected)s, %(cpu_throttle_events)s, %(ecc_corrected_delta)s, %(cpu_throttle_delta)s,
+		%(smart_cache_age_seconds)s
 	)
 	"""
 
@@ -761,6 +797,39 @@ def store_hardware(cursor, server_name: str, metrics: Dict, reset: bool = False)
 			INSERT INTO server_temperatures (server_name, sensor_id, chip, sensor, temp_c, limit_c)
 			VALUES (%(server_name)s, %(sensor_id)s, %(chip)s, %(sensor)s, %(temp_c)s, %(limit_c)s)
 		""", dict(t, server_name=server_name))
+    store_disk_health(cursor, server_name, metrics)
+
+
+DISK_HEALTH_COLUMNS = ["device", "protocol", "model", "serial", "capacity_bytes", "rotation_rpm",
+                       "exit_status", "health", "temperature_c", "power_on_hours", "power_cycles",
+                       "reallocated", "pending", "offline_uncorrectable", "reported_uncorrect",
+                       "crc_errors", "media_errors", "percentage_used", "available_spare",
+                       "spare_threshold", "data_written_bytes"]
+
+
+def store_disk_health(cursor, server_name: str, metrics: Dict):
+    """Store the SMART cache's disks once per cache rewrite (it is read every run).
+
+    observed_at uses the database clock (now minus the cache age), so server
+    clock skew does not shift it.
+    """
+    written, age = metrics.get("smart_cache_written_at"), metrics.get("smart_cache_age_seconds")
+    disks = metrics.get("disk_health", [])
+    if not disks or written is None or age is None:
+        return
+    cursor.execute("SELECT MAX(cache_written_epoch) FROM server_disk_health WHERE server_name = %s",
+                   (server_name,))
+    row = cursor.fetchone()
+    if row and row[0] == written:
+        return
+    columns = ["server_name", "cache_written_epoch", *DISK_HEALTH_COLUMNS]
+    for disk in disks:
+        values = dict(disk, server_name=server_name, cache_written_epoch=written, age=max(age, 0),
+                      serial=disk["serial"] or None, model=disk["model"] or None,
+                      protocol=disk["protocol"] or None)
+        cursor.execute(f"INSERT INTO server_disk_health (observed_at, {', '.join(columns)}) "
+                       f"VALUES (CURRENT_TIMESTAMP - %(age)s * INTERVAL '1 second', "
+                       f"{', '.join(f'%({c})s' for c in columns)})", values)
 
 
 def store_sessions(cursor, server_name: str, sessions: List[Dict]):

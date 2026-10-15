@@ -823,9 +823,9 @@
         if (!body || !serverName) return;
         body.innerHTML = '<div class="spinner" style="margin: 1rem 0;"></div>';
 
-        let fs, io, net, svc;
+        let fs, io, net, svc, smart, raid;
         try {
-            [fs, io, net, svc] = await Promise.all(['filesystems', 'disk-io', 'network', 'services']
+            [fs, io, net, svc, smart, raid] = await Promise.all(['filesystems', 'disk-io', 'network', 'services', 'disk-health', 'raid']
                 .map(detail => API.getServerDetail(serverName, detail)));
         } catch (error) {
             console.error('Error loading machine detail:', error);
@@ -892,6 +892,38 @@
             </tr>`;
         }).join('');
 
+        // SMART summary from the hourly root job; red = failing now, amber = wear or early signs
+        const smartTone = d => {
+            if (d.health === 'failed' || (d.exit_status & 24) || d.pending > 0 || d.offline_uncorrectable > 0
+                || d.media_errors > 0) return ['status-offline', 'failing'];
+            if (d.reallocated > 0 || d.reported_uncorrect > 0 || (d.exit_status & 128)
+                || d.percentage_used >= 80) return ['status-warning', 'worn'];
+            return { passed: ['', 'healthy'], standby: ['', 'asleep'], unsupported: ['', 'no SMART'] }[d.health]
+                || ['', escapeHtml(d.health || 'unknown')];
+        };
+        const smartRows = smart.data.map(d => {
+            const [tone, label] = smartTone(d);
+            const errors = [['reallocated', d.reallocated], ['unreadable', d.pending], ['media errors', d.media_errors]]
+                .filter(([, n]) => n > 0).map(([t, n]) => `${n} ${t}`).join(', ');
+            return `<tr>
+                <td><strong>${escapeHtml(d.device)}</strong>
+                    <span class="cell-subline" title="${escapeHtml(d.serial || '')}">${escapeHtml(d.model || '')}${d.capacity_bytes ? ` · ${formatBytes(d.capacity_bytes)}` : ''}</span></td>
+                <td><span class="status-badge ${tone}"><span class="status-dot"></span>${label}</span>
+                    ${errors ? `<span class="cell-subline">${errors}</span>` : ''}</td>
+                <td class="cell-numeric">${d.power_on_hours != null ? `${(d.power_on_hours / 8766).toFixed(1)} y` : '—'}</td>
+                <td class="cell-numeric">${d.percentage_used != null ? `${d.percentage_used}%` : '—'}</td>
+                <td class="cell-numeric">${d.temperature_c != null ? `${d.temperature_c} °C` : '—'}</td>
+            </tr>`;
+        }).join('');
+        const raidLine = raid.data.map(r => {
+            const missing = r.degraded || 0;
+            const tone = missing || r.failed ? 'status-offline' : '';
+            const state = missing ? `${r.raid_disks - missing} of ${r.raid_disks} disks`
+                : r.failed ? `${r.failed} failed` : r.sync_action && r.sync_action !== 'idle'
+                ? `${escapeHtml(r.sync_action)} ${r.sync_percent ?? ''}%` : 'healthy';
+            return `<span class="status-badge ${tone}"><span class="status-dot"></span>${escapeHtml(r.array_name)} ${escapeHtml(r.level || '')}: ${state}</span>`;
+        }).join('');
+
         const table = (caption, head, rows, empty) => `
             <div class="table-wrapper">
                 <table class="data-table data-table--compact">
@@ -911,6 +943,7 @@
                     <div class="machine-services">${services}</div>
                     <span class="fig-label">Pressure stalls</span>
                     <div>${pressure}</div>
+                    ${raidLine ? `<span class="fig-label">Software RAID</span><div class="machine-services">${raidLine}</div>` : ''}
                 </div>
             </div>
             ${table('Filesystems', [['Mount'], ['Type'], ['Used'], ['Free', 'col-numeric'], ['Size', 'col-numeric'], ['Inodes', 'col-numeric']],
@@ -921,6 +954,8 @@
                 ${table('Network', [['Interface'], ['In', 'col-numeric'], ['Out', 'col-numeric'], ['Errors', 'col-numeric'], ['Drops', 'col-numeric']],
                         netRows, 'No network data yet.')}
             </div>
+            ${table('Disk health (SMART)', [['Disk'], ['Health'], ['Powered on', 'col-numeric'], ['Wear', 'col-numeric'], ['Temp', 'col-numeric']],
+                    smartRows, 'Not collected: the disk-health job is not installed on this server (virtual machines have no SMART).')}
             <p class="action-note">Disk and network rates are averages since the previous collection (normally 15 minutes); errors and drops are counts in that interval.
             ${idle ? `${idle} device${idle > 1 ? 's' : ''} with no I/O since boot hidden.` : ''}</p>`;
     }

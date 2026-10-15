@@ -231,6 +231,103 @@ class HostMetricsTests(unittest.TestCase):
             parse_monitoring_data("format_version=2\n")
 
 
+SMART_FIXTURES = HERE / "tests" / "fixtures" / "smartctl"
+# Replays recorded `smartctl -a` output per device; the scan lists one device per fixture
+SMARTCTL_STUB = """#!/bin/bash
+case "$1" in
+  --version) echo "smartctl 7.0 2018-12-30 r4883 [x86_64-linux] (local build)"; exit 0 ;;
+  --scan-open)
+    echo "/dev/sda -d sat # /dev/sda [SAT], ATA device"
+    echo "/dev/nvme0 -d nvme # /dev/nvme0, NVMe device"
+    echo "/dev/sdb -d sat # /dev/sdb [SAT], ATA device"
+    echo "/dev/sdc -d sat # /dev/sdc [SAT], ATA device"
+    echo "/dev/sdd -d scsi # /dev/sdd, SCSI device"
+    echo "/dev/bus/0 -d megaraid,1 # /dev/bus/0 [megaraid_disk_01], SCSI device"
+    exit 0 ;;
+esac
+for dev; do case "$dev" in /dev/*) break ;; esac; done
+case "$dev" in
+  /dev/sda) cat "$FIX/ata-failing-5.43.txt"; exit 192 ;;
+  /dev/nvme0) cat "$FIX/nvme-7.0.txt"; exit 0 ;;
+  /dev/sdb) cat "$FIX/ssd-7.0.txt"; exit 0 ;;
+  /dev/sdc) cat "$FIX/standby.txt"; exit 2 ;;
+  /dev/sdd) cat "$FIX/vm-unsupported.txt"; exit 4 ;;
+  *) echo "Smartctl open device: $dev failed: No such device"; exit 2 ;;
+esac
+"""
+
+
+class DiskHealthTests(unittest.TestCase):
+    """host/disk-health against recorded smartctl output, then through mini_monitering.sh."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        stub = Path(cls.tmp.name) / "smartctl"
+        stub.write_text(SMARTCTL_STUB)
+        stub.chmod(0o755)
+        cls.cache = Path(cls.tmp.name) / "cache" / "disk-health.tsv"
+        env = dict(os.environ, SMARTCTL=str(stub), FIX=str(SMART_FIXTURES))
+        subprocess.run(["bash", str(HERE / "host" / "disk-health"), str(cls.cache)],
+                       env=env, check=True, timeout=60)
+        cls.metrics = parse_monitoring_data(run_script(
+            "mini_monitering.sh", "--kv", env=dict(os.environ, SMART_CACHE=str(cls.cache))))
+        cls.disks = {d["device"]: d for d in cls.metrics["disk_health"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_cache_is_world_readable_with_header(self):
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o644)
+        self.assertTrue(self.cache.read_text().startswith("#disk-health format=1 written_at="))
+        self.assertEqual(self.metrics["smart_cache_format"], "1")
+        self.assertTrue(0 <= self.metrics["smart_cache_age_seconds"] < 60)
+        self.assertEqual(list(Path(self.tmp.name, "cache").iterdir()), [self.cache])  # no temp files left
+
+    def test_failing_ata_disk_on_smartctl_5_43(self):
+        d = self.disks["sda"]
+        self.assertEqual((d["protocol"], d["model"], d["serial"]), ("ata", "ST2000DM001-1CH164", "TESTSERIAL1"))
+        self.assertEqual(d["health"], "passed")  # SMART still says PASSED; the counters do not
+        self.assertEqual((d["exit_status"], d["reallocated"], d["pending"], d["offline_uncorrectable"],
+                          d["reported_uncorrect"], d["crc_errors"]), (192, 7691, 5677, 5677, 8076, 0))
+        self.assertEqual((d["power_on_hours"], d["power_cycles"], d["temperature_c"]), (21404, 108, 39))
+        self.assertEqual(d["capacity_bytes"], 2000398934016)
+        self.assertEqual(d["data_written_bytes"], 38105673647 * 512)
+
+    def test_nvme_health_log(self):
+        d = self.disks["nvme0"]
+        self.assertEqual((d["protocol"], d["rotation_rpm"], d["health"]), ("nvme", 0, "passed"))
+        self.assertEqual((d["percentage_used"], d["available_spare"], d["spare_threshold"], d["media_errors"]),
+                         (9, 100, 5, 0))
+        self.assertEqual(d["data_written_bytes"], 15176717 * 512000)
+        self.assertEqual(d["temperature_c"], 37)
+        self.assertIsNone(d["reallocated"])
+
+    def test_sata_ssd_wear_from_normalized_value(self):
+        d = self.disks["sdb"]
+        self.assertEqual((d["rotation_rpm"], d["percentage_used"]), (0, 1))
+        self.assertIsNone(d["pending"])  # Samsung has no attribute 197: unknown, not 0
+
+    def test_standby_unsupported_and_unopenable(self):
+        self.assertEqual(self.disks["sdc"]["health"], "standby")
+        vm = self.disks["sdd"]
+        self.assertEqual((vm["health"], vm["temperature_c"], vm["model"]), ("unsupported", None, "Virtual disk"))
+        self.assertEqual(self.disks["0:megaraid,1"]["health"], "unknown")
+
+    def test_unknown_cache_format_is_not_passed_through(self):
+        other = Path(self.tmp.name) / "future.tsv"
+        other.write_text(self.cache.read_text().replace("format=1", "format=2", 1))
+        metrics = parse_monitoring_data(run_script(
+            "mini_monitering.sh", "--kv", env=dict(os.environ, SMART_CACHE=str(other))))
+        self.assertEqual((metrics["smart_cache_format"], metrics["disk_health"]), ("2", []))
+
+    def test_no_cache_means_feature_off(self):
+        metrics = parse_monitoring_data(run_script(
+            "mini_monitering.sh", "--kv", env=dict(os.environ, SMART_CACHE="/nonexistent/disk-health.tsv")))
+        self.assertEqual((metrics["smart_cache_age_seconds"], metrics["disk_health"]), (None, []))
+
+
 def tsv(**overrides):
     row = dict(uid="1000", user="alice", cpu="412.50", mem="3.20", rss_kb="2048", disk="",
                process_count="7", top_process="spectre x", last_login="2026-09-30 08:15:00",
@@ -347,6 +444,21 @@ class BackendTests(unittest.TestCase):
         disk = dict(device="sda", model="WDC", state="running", ioerr_count=1004, iotimeout_count=None)
         backend.store_hardware(cursor, "a", {"disk_states": [disk]})
         self.assertEqual(cursor.inserts[0]["ioerr_delta"], 4)
+
+    def test_disk_health_stored_once_per_cache_rewrite(self):
+        disk = dict.fromkeys(backend.DISK_HEALTH_COLUMNS)
+        disk.update(device="sda", protocol="ata", model="WDC", serial="X1", health="passed")
+        metrics = {"disk_health": [disk], "smart_cache_written_at": 1000, "smart_cache_age_seconds": 30}
+
+        class Cursor(FakeCursor):
+            def fetchone(self):
+                return (self.previous,)
+        same = Cursor(1000)
+        backend.store_disk_health(same, "a", metrics)
+        self.assertEqual(same.inserts, [])
+        newer = Cursor(400)
+        backend.store_disk_health(newer, "a", metrics)
+        self.assertEqual((newer.inserts[0]["serial"], newer.inserts[0]["age"]), ("X1", 30))
 
     def test_clock_skew_from_collected_at(self):
         ahead = int(time.time()) + 120
