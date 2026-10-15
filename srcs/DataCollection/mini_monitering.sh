@@ -86,14 +86,12 @@ read -r CPU_USAGE CPU_IOWAIT CPU_STEAL < <(awk \
 	printf "%.1f %.1f %.1f\n", (dt-(i2-i1)-(w2-w1)-(s2-s1))/dt*100, (w2-w1)/dt*100, (s2-s1)/dt*100
 }')
 
-LAST_BOOT=$(uptime -s 2>/dev/null || who -b | awk '{print $3 " " $4}')
-TCP=$(awk '/^TCP:/ {print $3}' /proc/net/sockstat)
+# Boot time from the kernel: `uptime -s` is missing on RHEL 6, and `who -b`
+# prints no year under LC_ALL=C
+BTIME=$(awk '/^btime/ {print $2}' /proc/stat)
+LAST_BOOT=$(date -d "@$BTIME" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
 USER_LOG=$(who | awk '{print $1}' | sort -u | wc -l)
 
-# Distinct people, not sockets: VNC = owners of Xvnc servers (visible without
-# root); SSH = users with a login session from a remote host in utmp.
-ACTIVE_VNC=$(ps -C Xvnc -o user= 2>/dev/null | sort -u | grep -c .)
-ACTIVE_SSH=$(who | awk '$NF ~ /^\(/ && $NF !~ /^\(:/ {print $1}' | sort -u | grep -c .)
 read -r PROCS_RUNNING PROCS_BLOCKED < <(awk '/^procs_running/ {r=$2} /^procs_blocked/ {b=$2} END {print r, b}' /proc/stat)
 # Zombies: exited children their parent has not reaped
 PROCS_ZOMBIE=$(ps -e -o stat= 2>/dev/null | grep -c '^Z')
@@ -132,7 +130,6 @@ SERVICE_LINES=$(for name in $SERVICES; do printf 'svc=%s\t%s\t1\n' "$name" "$(se
 	fi)
 
 # Login sessions, one line each: kind user session from started_epoch idle_seconds viewers
-BTIME=$(awk '/^btime/ {print $2}' /proc/stat)
 HZ=$(getconf CLK_TCK)
 NOW=$(date +%s)
 proc_start() {
@@ -179,6 +176,8 @@ ESTABLISHED=$(awk '
 		else addr = "ipv6"
 		print hex(l[2]), addr
 	}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+# Established TCP sockets, IPv4 and IPv6 (a loopback connection has two)
+TCP=$(printf '%s\n' "$ESTABLISHED" | grep -c .)
 # VNC: one Xvnc per desktop. Its port is -rfbport, else 5900 + display number;
 # viewers = clients connected to that port now (127.0.0.1 = through an SSH tunnel).
 VNC_LINES=$(ps -C Xvnc,Xtigervnc,Xvnc-core -o pid= -o uid= -o args= 2>/dev/null | while read -r pid uid args; do
@@ -202,6 +201,10 @@ VNC_LINES=$(ps -C Xvnc,Xtigervnc,Xvnc-core -o pid= -o uid= -o args= 2>/dev/null 
 	printf 'sess=vnc\t%s\t%s\t%s\t%s\t\t%s\n' "${user:-$uid}" "$display" "$from" "$(proc_start "$pid")" "$viewers"
 done)
 SESSION_LINES=$(printf '%s\n' "$VNC_LINES" "$SSH_TTY_LINES" "$SSH_NOTTY_LINES" | grep .)
+# Distinct people, not sockets, counted from the session rows so the totals match them
+distinct_users() { printf '%s\n' "$@" | awk -F'\t' 'NF > 1 {print $2}' | sort -u | grep -c .; }
+ACTIVE_VNC=$(distinct_users "$VNC_LINES")
+ACTIVE_SSH=$(distinct_users "$SSH_TTY_LINES" "$SSH_NOTTY_LINES")
 
 # Required mounts, read from /proc/mounts (never hangs). A name matches a mount
 # point or export path exactly or as its last component ("lab" matches /x/lab and
@@ -275,7 +278,9 @@ BLOCK_DEVICES=$(awk '
 	$3 ~ /^(loop|ram|sr|fd|zram)/ { next }
 	{
 		dev = $3; sysdir = "/sys/block/" dev
-		if (system("test -d " sysdir) != 0) next    # partitions are not under /sys/block
+		# Partitions are not under /sys/block; every whole device has a "dev" file there
+		devfile = sysdir "/dev"; ok = (getline line < devfile) > 0; close(devfile)
+		if (!ok) next
 		name = dev
 		if ((getline line < (sysdir "/dm/name")) > 0) name = line
 		close(sysdir "/dm/name")

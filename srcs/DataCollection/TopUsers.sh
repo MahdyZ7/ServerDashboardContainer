@@ -88,8 +88,9 @@ awk -v hz="$HZ" -v elapsed="$(awk -v a="$T1" -v b="$T2" 'BEGIN {print b - a}')" 
 		if (pid in r2) {
 			io_ok[uid] = 1
 			ior[uid] += r2[pid]; iow[uid] += w2[pid]
-			dr[uid] += (same && pid in r1) ? r2[pid] - r1[pid] : 0
-			dw[uid] += (same && pid in w1) ? w2[pid] - w1[pid] : 0
+			# A process started in the window did all of its I/O in the window
+			if (!same) { dr[uid] += r2[pid]; dw[uid] += w2[pid] }
+			else if (pid in r1) { dr[uid] += r2[pid] - r1[pid]; dw[uid] += w2[pid] - w1[pid] }
 		}
 	}
 	END {
@@ -149,13 +150,19 @@ get_disk_usage() {
 	echo "$total" | tail -1 | awk '{printf "%.2f", $1 / 1048576}'
 }
 
-# Most recent login as "YYYY-MM-DD HH:MM:SS", empty if never/unknown
-get_last_login() {
-	local stamp
-	stamp=$(last -F -w -n 1 "$1" 2>/dev/null </dev/null | head -n 1 |
-		grep -oE '[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]+ [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}' | head -n 1)
-	[ -n "$stamp" ] && date -d "$stamp" '+%Y-%m-%d %H:%M:%S' 2>/dev/null
-}
+# Most recent login per user as "YYYY-MM-DD HH:MM:SS", from one pass over wtmp
+# (`last` lists newest first). Users missing from it never logged in or are unknown.
+declare -A LAST_LOGIN
+while IFS=$'\t' read -r name stamp; do
+	LAST_LOGIN[$name]=$stamp
+done < <(last -F -w 2>/dev/null </dev/null | awk '
+	BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = i }
+	$1 != "" && !($1 in seen) &&
+	match($0, /[A-Z][a-z][a-z] [A-Z][a-z][a-z] +[0-9]+ [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [0-9][0-9][0-9][0-9]/) {
+		seen[$1] = 1
+		split(substr($0, RSTART, RLENGTH), d, " ")    # weekday month day time year
+		if (d[2] in mon) printf "%s\t%04d-%02d-%02d %s\n", $1, d[5], mon[d[2]], d[3], d[4]
+	}')
 
 if $headers; then
 	printf "UID\tUSERNAME\tCPU%%(1 CPU=100)\tMEM%%\tRSS_KB\tDISK_GIB\tPROCS\tTOP_PROCESS\tLAST_LOGIN\tFULL_NAME\tIO_READ_B\tIO_WRITE_B\tIO_READ_B/S\tIO_WRITE_B/S\n"
@@ -179,5 +186,5 @@ while read -r uid; do
 	full_name=${gecos%%,*}
 	printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
 		"$uid" "$user" "$cpu" "$mem" "$rss" "$disk" "$procs" "$top_process" \
-		"$(get_last_login "$user")" "${full_name//$'\t'/ }" "$io_r" "$io_w" "$io_rbps" "$io_wbps"
+		"${LAST_LOGIN[$user]}" "${full_name//$'\t'/ }" "$io_r" "$io_w" "$io_rbps" "$io_wbps"
 done < "$WORK/uids" | sort -t$'\t' -k3,3gr -k4,4gr

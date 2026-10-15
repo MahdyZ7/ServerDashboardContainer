@@ -1,6 +1,8 @@
 """Collector scripts and parsers, exercised locally without SSH or a database."""
+from datetime import datetime
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,6 +114,21 @@ class HostMetricsTests(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_monitoring_data("format_version=2\nblk=sda\tsda\t1\n")
 
+    def test_last_boot_is_kernel_boot_time(self):
+        # `who -b` under LC_ALL=C has no year, which broke this on RHEL 6
+        metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        with open("/proc/stat") as stat:
+            btime = next(int(line.split()[1]) for line in stat if line.startswith("btime"))
+        expected = datetime.fromtimestamp(btime).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(metrics["last_boot"], expected)
+
+    def test_user_counts_match_session_rows(self):
+        metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        for kind, key in (("vnc", "active_vnc_users"), ("ssh", "active_ssh_users")):
+            users = {s["username"] for s in metrics["sessions"] if s["kind"] == kind}
+            self.assertEqual(metrics[key], len(users), key)
+        self.assertGreaterEqual(metrics["tcp_connections"], 0)
+
     def test_old_or_unknown_format_is_rejected(self):
         with self.assertRaises(ParseError):
             parse_monitoring_data("Linux,RHEL 9,2,8,1G/2G,50,1T/2T,50%,0.1,0.2,0.3")
@@ -139,6 +156,33 @@ class TopUsersTests(unittest.TestCase):
         # Own processes are readable, so I/O is measured rather than unknown
         self.assertIsNotNone(me[0]["io_read_bytes"])
         self.assertIs(me[0]["disk"], DISK_NOT_COLLECTED)
+
+    def test_last_login_matches_per_user_last(self):
+        rows = parse_top_users(run_script("TopUsers.sh", "--no-headers", "--sample-seconds", "1"))
+        for row in rows["top_users"]:
+            if row["user"] not in (os.environ.get("USER"), "root"):
+                continue
+            out = subprocess.run(["last", "-F", "-w", "-n", "1", row["user"]],
+                                 capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+            match = re.search(r"[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ \d{2}:\d{2}:\d{2} \d{4}", out)
+            expected = datetime.strptime(match.group(0), "%a %b %d %H:%M:%S %Y") if match else None
+            self.assertEqual(row["last_login"], expected, row["user"])
+
+    def test_io_of_process_started_in_window_is_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fstype = subprocess.run(["stat", "-f", "-c", "%T", tmp], capture_output=True, text=True).stdout
+            if fstype.strip() == "tmpfs":
+                self.skipTest("tmpfs writes are not counted in write_bytes")
+            # Forked after the first sample and still alive at the second
+            writer = (f"sleep 1; python3 -c \"import os, time; fd = os.open('{tmp}/f', os.O_WRONLY | os.O_CREAT); "
+                      f"os.write(fd, bytes(16 << 20)); os.fsync(fd); time.sleep(5)\"; true")
+            background = subprocess.Popen(["bash", "-c", writer])
+            try:
+                rows = parse_top_users(run_script("TopUsers.sh", "--no-headers", "--sample-seconds", "3"))
+            finally:
+                background.wait()
+        me = next(r for r in rows["top_users"] if r["uid"] == os.getuid())
+        self.assertGreaterEqual(me["io_write_bps"], (16 << 20) / 3 / 2)
 
     def test_cpu_above_one_core_and_unknown_io(self):
         row = parse_top_users("#format=2 sample_seconds=2\n" + tsv())["top_users"][0]
