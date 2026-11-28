@@ -218,12 +218,22 @@
         if (!body) return;
         loadAttention();
         loadOverviewLicenses();
+        bindFleetFilters();
+        await loadFleet();
+    }
 
+    /**
+     * Fleet table only (the job-requirement filters reload just this)
+     */
+    async function loadFleet() {
+        const body = document.getElementById('fleet-body');
+        if (!body) return;
+        const requirements = readFleetFilters();
         try {
-            const response = await API.getFleet();
+            const response = await API.getFleet(requirements);
             if (!response.success) throw new Error(response.error || 'Bad response');
             const rows = response.data || [];
-            renderOverviewLede(rows);
+            renderOverviewLede(rows);  // filters reorder rows, never drop them
             window.ServersMenu?.mark(rows.map(r => ({ server_name: r.server_name, online: r.status !== 'offline' })));
             body.innerHTML = rows.length ? rows.map(renderFleetRow).join('') : `
                 <tr><td colspan="${FLEET_COLUMNS}" class="table-empty">No server data yet.</td></tr>`;
@@ -238,6 +248,61 @@
     }
 
     const FLEET_COLUMNS = 6;
+    const FLEET_FILTER_KEY = 'fleetJobRequirements';
+
+    /** Job requirements from the filter form, e.g. { min_isa: '3', ecc: true } */
+    function readFleetFilters() {
+        const form = document.getElementById('fleet-filters');
+        if (!form) return {};
+        const req = {};
+        if (form.min_isa.value) req.min_isa = form.min_isa.value;
+        if (form.ecc.checked) req.ecc = true;
+        const ram = parseFloat(form.min_free_ram_gb.value);
+        if (ram > 0) req.min_free_ram_gb = ram;
+        form.querySelector('.fleet-filters-clear').hidden = !Object.keys(req).length;
+        return req;
+    }
+
+    function bindFleetFilters() {
+        const form = document.getElementById('fleet-filters');
+        if (!form || form.dataset.bound) return;
+        form.dataset.bound = '1';
+        try {
+            const saved = JSON.parse(localStorage.getItem(FLEET_FILTER_KEY) || '{}');
+            form.min_isa.value = saved.min_isa || '';
+            form.ecc.checked = !!saved.ecc;
+            form.min_free_ram_gb.value = saved.min_free_ram_gb || '';
+        } catch (e) { /* ignore a corrupt saved filter */ }
+        let timer;
+        const apply = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                localStorage.setItem(FLEET_FILTER_KEY, JSON.stringify(readFleetFilters()));
+                loadFleet();
+            }, 250);
+        };
+        form.addEventListener('change', apply);
+        form.addEventListener('input', e => { if (e.target.name === 'min_free_ram_gb') apply(); });
+        form.addEventListener('reset', () => setTimeout(apply));
+        form.addEventListener('submit', e => { e.preventDefault(); apply(); });
+    }
+
+    /**
+     * One short line under the server name: "4.0 GHz · v4 · ECC"; the CPU model,
+     * extensions and memory modules are in its tooltip
+     */
+    function hardwareLine(hw) {
+        if (!hw) return '';
+        const ghz = hw.cpu_max_ghz || hw.cpu_base_ghz;
+        const ecc = { yes: 'ECC', no: 'no ECC' }[hw.ecc] || (hw.virtual_machine ? 'VM' : null);
+        const parts = [ghz ? `${ghz.toFixed(1)} GHz` : null, hw.isa_level ? `v${hw.isa_level}` : null, ecc].filter(Boolean);
+        if (!parts.length) return '';
+        const memory = hw.mem_type ? `${hw.mem_type}${hw.mem_speed_mts ? `-${hw.mem_speed_mts}` : ''}` : null;
+        const title = [hw.cpu_model_full, hw.isa_name, hw.cpu_extensions?.length ? `Extensions: ${hw.cpu_extensions.join(', ')}` : null,
+            memory ? `Memory: ${memory}${hw.dimms_populated ? `, ${hw.dimms_populated} of ${hw.dimm_slots ?? '?'} slots used` : ''}` : null]
+            .filter(Boolean).join('\n');
+        return `<span class="fleet-hw${hw.ecc === 'no' ? ' is-warn' : ''}" title="${escapeHtml(title)}">${escapeHtml(parts.join(' · '))}</span>`;
+    }
 
     /**
      * Capacity cell: a bar filled to the share in use, then free / total.
@@ -277,6 +342,8 @@
         }
         const dot = r.status === 'warning' ? 'status-warning' : '';
         const star = r.best_for ? `<span class="best-star" title="Best place for a new job">★</span>` : '';
+        const unmet = r.unmet && r.unmet.length
+            ? `<span class="fleet-unmet">${escapeHtml(r.unmet.join(' · '))}</span>` : '';
         const lab = !r.detail_collected ? '<span class="cell-muted" title="Checked from the next collection">—</span>'
             : r.mounts.length ? r.mounts.map(m => {
                 const [icon, tone, label] = MOUNT_MARK[m.state] || ['fa-question', 'is-warn', m.state];
@@ -288,8 +355,8 @@
             `<span title="${inUse} ${word}"><strong>${n}</strong> ${kind}</span>`;
         const sessions = !r.detail_collected ? '<span class="cell-muted">—</span>'
             : count(r.vnc, r.vnc_in_use, 'VNC', 'with a viewer connected') + count(r.ssh, r.ssh_in_use, 'SSH', 'active in the last 30 min');
-        return `<tr class="fleet-row">
-            <td class="fleet-server"><span class="status-dot ${dot}" aria-hidden="true"></span>${link}${star}</td>
+        return `<tr class="fleet-row${unmet ? ' is-unmet' : ''}">
+            <td class="fleet-server"><span class="status-dot ${dot}" aria-hidden="true"></span>${link}${star}${hardwareLine(r.hardware)}${unmet}</td>
             <td>${capacityCell(r.free_cores, r.virtual_cpus, '')}</td>
             <td>${capacityCell(r.free_ram_gb, r.ram_total_gb, 'GB')}</td>
             <td class="cell-numeric">${disk != null ? `<span class="fleet-disk ${diskTone}">${disk}%</span>` : '—'}</td>
@@ -575,6 +642,56 @@
         return (b / 1099511627776).toFixed(2) + ' TB';
     }
 
+    function formatLimit(v) {
+        if (v == null) return '?';
+        return v < 0 ? 'unlimited' : Number(v).toLocaleString();
+    }
+
+    // Below this many open files EDA tools (place & route, large simulations) tend to fail
+    const NOFILE_RECOMMENDED = 65536;
+
+    /**
+     * CPU model and clocks, instruction set, memory modules and software rows
+     * for a spec sheet; rows with nothing known are left out
+     */
+    function hardwareRows(hw, infoRow) {
+        if (!hw) return '';
+        const rows = [];
+        if (hw.cpu_model) {
+            const clocks = [hw.cpu_base_ghz ? `base ${hw.cpu_base_ghz.toFixed(2)}` : null,
+                            hw.cpu_max_ghz ? `max ${hw.cpu_max_ghz.toFixed(2)} GHz` : (hw.cpu_base_ghz ? 'GHz' : null)]
+                .filter(Boolean).join(' / ');
+            const l3 = hw.l3_cache_mb ? ` · ${hw.l3_cache_mb} MB L3` : '';
+            rows.push(infoRow('CPU model', `<span title="${escapeHtml(hw.cpu_model_full || '')}">${escapeHtml(hw.cpu_model)}</span>
+                <span class="cell-subline">${escapeHtml(clocks)}${l3}${hw.virtual_machine ? ' · virtual machine' : ''}</span>`));
+        }
+        if (hw.isa_name) {
+            const ext = hw.cpu_extensions.length ? hw.cpu_extensions.join(', ') : 'no AVX';
+            rows.push(infoRow('Instruction set', `${escapeHtml(hw.isa_name)}<span class="cell-subline">${escapeHtml(ext)}</span>`));
+        }
+        const ecc = { yes: 'ECC', no: '<span class="text-warn">no ECC</span>' }[hw.ecc]
+            || (hw.virtual_machine ? 'ECC decided by the host' : 'ECC unknown');
+        if (hw.mem_type || hw.ecc) {
+            const speed = hw.mem_speed_mts ? ` ${hw.mem_speed_mts} MT/s` : '';
+            const rated = hw.mem_rated_mts && hw.mem_rated_mts !== hw.mem_speed_mts ? ` (rated ${hw.mem_rated_mts})` : '';
+            const slots = hw.dimms_populated ? `${hw.dimms_populated} of ${hw.dimm_slots ?? '?'} slots used` : '';
+            rows.push(infoRow('Memory modules', `${escapeHtml(hw.mem_type || '')}${speed}${rated}${hw.mem_type ? ' · ' : ''}${ecc}
+                ${slots ? `<span class="cell-subline">${slots}</span>` : ''}`));
+        }
+        if (hw.glibc_version || hw.kernel_release) {
+            rows.push(infoRow('Kernel / glibc', `glibc ${escapeHtml(hw.glibc_version || '?')}
+                <span class="cell-subline">${escapeHtml(hw.kernel_release || '')}</span>`));
+        }
+        if (hw.nofile_soft != null) {
+            const low = hw.nofile_soft >= 0 && hw.nofile_soft < NOFILE_RECOMMENDED;
+            rows.push(infoRow('Login limits', `<span class="${low ? 'text-warn' : ''}"
+                title="${low ? `Below ${NOFILE_RECOMMENDED.toLocaleString()} open files; large EDA runs may fail. Raise nofile in /etc/security/limits.d` : 'ulimit -n / -u of an SSH login'}">
+                ${formatLimit(hw.nofile_soft)} open files</span>
+                <span class="cell-subline">hard ${formatLimit(hw.nofile_hard)} · ${formatLimit(hw.nproc_soft)} processes</span>`));
+        }
+        return rows.join('');
+    }
+
     /**
      * Render a server specification sheet (Servers tab)
      */
@@ -633,9 +750,11 @@
                 </div>
 
                 <div class="server-info">
+                    ${server.ip_address || server.host ? infoRow('Address', [server.ip_address, server.host].filter(Boolean).map(escapeHtml).join(' · ')) : ''}
                     ${infoRow('Operating system', escapeHtml(server.operating_system || 'N/A'))}
                     ${infoRow('Last boot', escapeHtml(server.last_boot || 'N/A'))}
                     ${infoRow('CPUs', `${server.physical_cpus || '?'} physical / ${server.virtual_cpus || '?'} virtual`)}
+                    ${hardwareRows(server.hardware, infoRow)}
                     ${infoRow('Memory', `${escapeHtml(server.ram_used || '?')} of ${escapeHtml(server.ram_total || '?')}`)}
                     ${swapTotalMb > 0 ? infoRow('Swap', `${swapUsedMb} MB of ${swapTotalMb} MB`) : ''}
                     ${infoRow('Disk', `${escapeHtml(server.disk_used || '?')} of ${escapeHtml(server.disk_total || '?')}`)}
@@ -817,6 +936,8 @@
         </div>`;
     }
 
+    const MEDIA_LABEL = { nvme: 'NVMe SSD', ssd: 'SSD', hdd: 'HDD', mixed: 'SSD + HDD', network: 'network', virtual: 'virtual disk' };
+
     async function loadMachineDetail(serverName) {
         const body = document.getElementById('machine-detail-body');
         const stamp = document.getElementById('machine-collected');
@@ -858,7 +979,7 @@
             return `<tr>
                 <td><strong>${escapeHtml(f.mount_point)}</strong>
                     <span class="cell-subline" title="${escapeHtml(f.source || '')}">${escapeHtml(f.source || '')}${f.read_only ? ' · read-only' : ''}</span></td>
-                <td>${escapeHtml(f.fstype || '—')}</td>
+                <td>${escapeHtml(f.fstype || '—')}${f.media ? `<span class="cell-subline" title="Storage under this filesystem">${escapeHtml(MEDIA_LABEL[f.media] || f.media)}</span>` : ''}</td>
                 <td>${usage}</td>
                 <td class="cell-numeric">${f.avail_bytes != null ? formatBytes(f.avail_bytes) : '—'}</td>
                 <td class="cell-numeric">${f.size_bytes != null ? formatBytes(f.size_bytes) : '—'}</td>

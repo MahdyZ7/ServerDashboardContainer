@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE))
 from parsers import (  # noqa: E402
     DISK_NOT_COLLECTED, ParseError, TOP_USERS_COLUMNS, parse_monitoring_data, parse_top_users,
 )
-from rates import NETWORK_COUNTERS, disk_rates, network_rates  # noqa: E402
+from rates import NETWORK_COUNTERS, cgroup_rates, disk_rates, network_rates  # noqa: E402
 
 try:
     import backend  # noqa: E402  (needs psycopg2 and dotenv: run inside the collector image)
@@ -55,6 +55,50 @@ class HostMetricsTests(unittest.TestCase):
     def test_values_may_contain_equals_and_commas(self):
         metrics = parse_monitoring_data("format_version=3\narchitecture=Linux #1 SMP, a=b\n")
         self.assertEqual(metrics["architecture"], "Linux #1 SMP, a=b")
+
+    def test_inventory_skipped_only_on_the_known_boot(self):
+        full = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        self.assertTrue(full["inventory"])
+        self.assertIsNotNone(full["architecture"])
+        same = parse_monitoring_data(run_script("mini_monitering.sh", "--kv", "--known-boot-id", full["boot_id"]))
+        self.assertFalse(same["inventory"])
+        self.assertIsNone(same["architecture"])
+        self.assertIsNone(same["physical_cpus"])
+        self.assertGreater(same["virtual_cpus"], 0)  # per-run, not inventory
+        rebooted = parse_monitoring_data(run_script("mini_monitering.sh", "--kv", "--known-boot-id", "old-boot"))
+        self.assertTrue(rebooted["inventory"])
+        self.assertEqual(rebooted["operating_system"], full["operating_system"])
+
+    def test_live_inventory_has_cpu_software_and_limits(self):
+        m = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        self.assertTrue(m["cpu_model"])
+        self.assertIsInstance(m["virtual_machine"], bool)
+        self.assertIsInstance(m["edac_loaded"], bool)
+        self.assertEqual(m["kernel_release"], os.uname().release)
+        self.assertRegex(m["glibc_version"], r"^\d+\.\d+")
+        self.assertTrue(m["nofile_soft"] == -1 or 0 < m["nofile_soft"] <= m["nofile_hard"] or m["nofile_hard"] == -1)
+        if os.uname().machine == "x86_64":
+            # glibc 2.33+ prints the levels it supports; the flag rules must agree
+            help_text = subprocess.run(["/lib64/ld-linux-x86-64.so.2", "--help"],
+                                       capture_output=True, text=True).stdout
+            supported = [int(v) for v in re.findall(r"x86-64-v(\d) \(supported", help_text)]
+            self.assertEqual(m["isa_level"], max(supported, default=1) if help_text else m["isa_level"])
+        # Same boot: none of it is sent again
+        same = parse_monitoring_data(run_script("mini_monitering.sh", "--kv", "--known-boot-id", m["boot_id"]))
+        self.assertIsNone(same["cpu_model"])
+        self.assertIsNone(same["isa_level"])
+
+    def test_live_filesystems_report_media(self):
+        m = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+        allowed = {None, "nvme", "ssd", "hdd", "mixed", "network", "virtual"}
+        for fs in m["filesystems"]:
+            self.assertIn(fs["media"], allowed, fs)
+            if fs["fstype"].startswith("nfs"):
+                self.assertEqual(fs["media"], "network")
+
+    def test_fs_record_without_media_from_an_older_script(self):
+        m = parse_monitoring_data("format_version=3\nfs=/\txfs\t/dev/sda1\t10\t5\t5\t1\t1\tmounted\t0\n")
+        self.assertIsNone(m["filesystems"][0]["media"])
 
     def test_live_output_has_mounts_devices_and_nics(self):
         metrics = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
@@ -328,6 +372,52 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual((metrics["smart_cache_age_seconds"], metrics["disk_health"]), (None, []))
 
 
+DMI_FIXTURES = HERE / "tests" / "fixtures" / "dmidecode"
+
+
+class HardwareInfoTests(unittest.TestCase):
+    """host/hardware-info against recorded dmidecode output, then through mini_monitering.sh."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def collect(self, fixture):
+        stub = Path(self.tmp.name) / "dmidecode"
+        stub.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 3.3; exit; }}\ncat "{DMI_FIXTURES / fixture}"\n')
+        stub.chmod(0o755)
+        cache = Path(self.tmp.name) / "cache" / "hardware-info.tsv"
+        subprocess.run(["bash", str(HERE / "host" / "hardware-info"), str(cache)],
+                       env=dict(os.environ, DMIDECODE=str(stub)), check=True, timeout=60)
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(list(cache.parent.iterdir()), [cache])  # no temp files left
+        return parse_monitoring_data(run_script(
+            "mini_monitering.sh", "--kv", env=dict(os.environ, HWINFO_CACHE=str(cache))))
+
+    def memory(self, m):
+        return tuple(m[k] for k in ("mem_type", "mem_speed_mts", "mem_rated_mts", "mem_ecc", "mem_ecc_dimms",
+                                    "dimms_populated", "dimm_slots"))
+
+    def test_two_socket_ecc_server_skips_empty_slots_and_flash(self):
+        self.assertEqual(self.memory(self.collect("server-ddr4-ecc.txt")),
+                         ("DDR4", 2666, 2666, "Multi-bit ECC", True, 3, 8))
+
+    def test_old_dmidecode_configured_clock_speed(self):
+        self.assertEqual(self.memory(self.collect("rhel6-ddr3.txt")),
+                         ("DDR3", 1333, 1600, "Single-bit ECC", True, 2, 2))
+
+    def test_workstation_without_ecc(self):
+        self.assertEqual(self.memory(self.collect("workstation-no-ecc.txt")),
+                         ("DDR5", 4400, 4800, "None", False, 2, 4))
+
+    def test_no_cache_or_unknown_format_means_unknown(self):
+        other = Path(self.tmp.name) / "future.tsv"
+        other.write_text("#hardware-info format=2 written_at=1\nmem_type=DDR9\n")
+        for path in ("/nonexistent/hardware-info.tsv", str(other)):
+            m = parse_monitoring_data(run_script("mini_monitering.sh", "--kv", env=dict(os.environ, HWINFO_CACHE=path)))
+            self.assertEqual(self.memory(m), (None,) * 7)
+
+
 def tsv(**overrides):
     row = dict(uid="1000", user="alice", cpu="412.50", mem="3.20", rss_kb="2048", disk="",
                process_count="7", top_process="spectre x", last_login="2026-09-30 08:15:00",
@@ -396,7 +486,28 @@ class TopUsersTests(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_top_users("#format=2\n" + tsv() + "\textra")
         with self.assertRaises(ParseError):
+            parse_top_users("#format=3\n" + tsv())  # format 3 has five more columns
+        with self.assertRaises(ParseError):
             parse_top_users(tsv())
+
+    def test_format_3_cgroup_columns(self):
+        row = parse_top_users("#format=3 sample_seconds=2\n" + tsv() + "\t1234\t9862222155\t8667242496\t\t")["top_users"][0]
+        self.assertEqual((row["cg_id"], row["cg_cpu_usec"], row["cg_mem_bytes"]), (1234, 9862222155, 8667242496))
+        self.assertIsNone(row["cg_io_read"])  # no io controller: unknown
+        old = parse_top_users("#format=2\n" + tsv())["top_users"][0]
+        self.assertIsNone(old["cg_id"])
+
+    def test_live_cgroup_counters_match_the_slice(self):
+        slice_dir = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice")
+        rows = parse_top_users(run_script("TopUsers.sh", "--no-headers", "--sample-seconds", "1"))["top_users"]
+        me = next(r for r in rows if r["uid"] == os.getuid())
+        if not (slice_dir / "cpu.stat").exists():
+            self.assertIsNone(me["cg_id"])
+            return
+        self.assertEqual(me["cg_id"], slice_dir.stat().st_ino)
+        usage = int(next(l.split()[1] for l in (slice_dir / "cpu.stat").read_text().splitlines()
+                         if l.startswith("usage_usec ")))
+        self.assertTrue(0 < me["cg_cpu_usec"] <= usage, (me["cg_cpu_usec"], usage))
 
 
 class FakeCursor:
@@ -460,12 +571,53 @@ class BackendTests(unittest.TestCase):
         backend.store_disk_health(newer, "a", metrics)
         self.assertEqual((newer.inserts[0]["serial"], newer.inserts[0]["age"]), ("X1", 30))
 
+    def test_bundle_runs_parts_in_parallel_and_splits_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.sh").write_text('printf "args=%s|%s\\n" "$1" "$2"; sleep 1\n')
+            Path(tmp, "b.sh").write_text('echo "b ran"; sleep 1; exit 3\n')
+            with unittest.mock.patch.object(backend, "SCRIPT_DIR", tmp):
+                bundle = backend.build_bundle([("a.sh", ["x y", "it's"]), ("b.sh", [])], "TOK_1")
+            start = time.time()
+            out = subprocess.run(["bash", "-s", "--"], input=bundle, capture_output=True, text=True).stdout
+            elapsed = time.time() - start
+        parts, remote_now = backend.split_bundle_output(out, "TOK_1", 2)
+        self.assertEqual(parts[0], (0, "args=x y|it's\n\n"))
+        self.assertEqual(parts[1], (3, "b ran\n\n"))
+        self.assertTrue(abs(remote_now - time.time()) < 5)
+        self.assertLess(elapsed, 1.9)  # both slept 1 s at the same time
+
+    def test_bundle_cut_short_has_unknown_status(self):
+        parts, remote_now = backend.split_bundle_output("partial output\n", "TOK_1", 2)
+        self.assertEqual((parts, remote_now), ([(None, ""), (None, "")], None))
+
+    def test_user_cgroup_rates_from_previous_rows(self):
+        cursor = FakeCursor([("alice", 7, 1_000_000, None, None, 900.0)])
+        previous = backend.previous_cgroup_counters(cursor, "a")
+        user = {"user": "alice", "cg_id": 7, "cg_cpu_usec": 901_000_000, "cg_io_read": None, "cg_io_write": None}
+        self.assertEqual(backend.user_cgroup_rates(previous, user)["cpu_avg"], 100.0)
+        self.assertIsNone(backend.user_cgroup_rates(previous, dict(user, user="bob"))["cpu_avg"])
+
     def test_clock_skew_from_collected_at(self):
         ahead = int(time.time()) + 120
         with unittest.mock.patch.object(backend, "run_remote_script",
                                         return_value=f"format_version=3\ncollected_at={ahead}\n"):
             metrics = backend.run_monitoring_script({"name": "a"})
         self.assertTrue(118 <= metrics["clock_skew_seconds"] <= 121, metrics["clock_skew_seconds"])
+
+
+    def test_inventory_stored_only_when_collected(self):
+        cursor = unittest.mock.MagicMock()
+        backend.store_inventory(cursor, "a", {"inventory": False, "architecture": None})
+        cursor.execute.assert_not_called()
+        backend.store_inventory(cursor, "a", {"inventory": True, "architecture": "Linux", "operating_system": "RHEL 9",
+                                              "physical_cpus": 2, "boot_id": "b1"})
+        sql, values = cursor.execute.call_args[0]
+        self.assertIn("ON CONFLICT (server_name)", sql)
+        self.assertEqual((values["server_name"], values["boot_id"], values["physical_cpus"]), ("a", "b1", 2))
+
+    def test_known_boot_id_passed_only_when_stored(self):
+        self.assertNotIn("--known-boot-id", backend.host_metrics_args(None))
+        self.assertEqual(backend.host_metrics_args("b1")[-2:], ["--known-boot-id", "b1"])
 
 
 class RateTests(unittest.TestCase):
@@ -486,6 +638,16 @@ class RateTests(unittest.TestCase):
         self.assertIsNone(disk_rates(self.PREV, cur, 10.0)["read_bps"])
         self.assertIsNone(disk_rates(None, self.PREV, None)["util_percent"])
         self.assertIsNone(disk_rates(self.PREV, self.PREV, 3 * 3600)["read_bps"])
+
+    def test_cgroup_averages_only_within_one_slice(self):
+        prev = {"cg_id": 7, "cg_cpu_usec": 1_000_000, "cg_io_read": 0, "cg_io_write": 0}
+        cur = {"cg_id": 7, "cg_cpu_usec": 1_000_000 + 450_000_000, "cg_io_read": 900_000, "cg_io_write": None}
+        rates = cgroup_rates(prev, cur, 900.0)
+        self.assertEqual(rates["cpu_avg"], 50.0)  # half a CPU over 15 minutes
+        self.assertIsNone(rates["io_read_avg_bps"])  # write counter unknown: no I/O pair
+        self.assertIsNone(cgroup_rates(prev, dict(cur, cg_id=8), 900.0)["cpu_avg"])  # new slice
+        self.assertIsNone(cgroup_rates(prev, dict(cur, cg_cpu_usec=5), 900.0)["cpu_avg"])  # went backwards
+        self.assertIsNone(cgroup_rates(None, cur, None)["cpu_avg"])
 
     def test_network_errors_are_interval_counts(self):
         prev = dict(rx_bytes=0, tx_bytes=0, rx_packets=0, tx_packets=0, rx_errors=5,

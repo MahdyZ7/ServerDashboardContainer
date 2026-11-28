@@ -11,6 +11,17 @@
     const BASE_DELAY = 500;
     const FETCH_TIMEOUT = 10000;
 
+    /** "?min_isa=3&ecc=1" from placement requirements; empty values are left out */
+    function requirementQuery(req) {
+        const params = new URLSearchParams();
+        Object.entries(req || {}).forEach(([k, v]) => {
+            if (v === true) params.set(k, '1');
+            else if (v) params.set(k, String(v));
+        });
+        const q = params.toString();
+        return q ? `?${q}` : '';
+    }
+
     /**
      * Fetch with timeout
      */
@@ -97,13 +108,14 @@
             return fetchWithRetry(`${API_BASE}/insights/attention`);
         },
 
-        // Overview table: servers ranked by free capacity with sessions and mounts
-        async getFleet() {
-            return fetchWithRetry(`${API_BASE}/overview/fleet`);
+        // Overview table: servers ranked by free capacity with sessions and mounts.
+        // requirements: { min_isa: 1-4, ecc: true, min_free_ram_gb: number } (all optional)
+        async getFleet(requirements = {}) {
+            return fetchWithRetry(`${API_BASE}/overview/fleet${requirementQuery(requirements)}`);
         },
 
-        async getPlacement() {
-            return fetchWithRetry(`${API_BASE}/insights/placement`);
+        async getPlacement(requirements = {}) {
+            return fetchWithRetry(`${API_BASE}/insights/placement${requirementQuery(requirements)}`);
         },
 
         async getUserFootprint(username) {

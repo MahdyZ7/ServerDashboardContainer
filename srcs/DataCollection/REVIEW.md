@@ -30,7 +30,7 @@ servers (RHEL 6.6 → 9.8). Tests: `python3 -m unittest discover -s srcs/DataCol
 | Pressure / runnable tasks | **Added.** `psi_*_avg60` (NULL where the kernel lacks PSI — none of the current hosts enable it; boot with `psi=1` on RHEL 8/9) and `procs_running` / `procs_blocked`. |
 | No per-user history | **Added.** `top_users_history`: rows where an account used ≥ 5 % of a CPU, ≥ 1 GiB RSS or ≥ 1 MiB/s I/O. API: `/api/users/<name>/history/<hours>`. |
 | License integration | **Done.** Every 5 min `LicenseUsage.sh` runs over SSH on `LICENSE_QUERY_SERVER` (vendor tools stay on the EDA host). `license_parser.py` (tested on an anonymised capture) gives per-vendor status ok/partial/failed; a failed query never overwrites the last good figures. Tables: `license_snapshots`, `license_features` (current), `license_usage_history` (in-use only), `license_checkouts` (owner, client host matched to a monitored server, display, raw + resolved start). API `/api/licenses/summary`, `/api/licenses/history/<feature>`; footprint lists a user's checkouts; insights flag exhausted pools, failed/stale/incomplete queries. Cadence currently reports 239 of 257 features as "unsupported by licensed server" — shown as incomplete, still for the license administrator. |
-| Host and per-user samples are taken seconds apart in separate SSH sessions | **Open.** A bursty job can appear in one and not the other. Planned: phase 4 of the 2026-10-15 upgrade plan. |
+| Host and per-user samples are taken seconds apart in separate SSH sessions | **Fixed 2026-10-15** (phase 4.3): one session, both scripts in parallel; disk-scan runs excepted. |
 | Former RECOMMENDATIONS.md medium priority: process states, service health | **Added.** `procs_zombie`; `server_services` with the state of `MONITORED_SERVICES` (default `sshd crond`) plus any other failed systemd unit (`service … status` on RHEL 6). Insights warn on a stopped monitored service and list other failed units. |
 | Unused schema generator / `UserInfo.sh` | **Removed.** `schema/`, generated parsers/models/migrations/docs and the lifetime-CPU `UserInfo.sh` were deleted; `init_db()` in `backend.py` is the schema source of truth. |
 | Who is on a server (added 2026-10-12) | **Added.** `server_sessions`: SSH logins with idle time (terminal last input), terminal-less SSH (`sshd: user@notty`), and VNC desktops with viewers connected (established TCP on the Xvnc port, from `/proc/net/tcp`). No root needed; the collector's own connection is excluded. |
@@ -438,6 +438,35 @@ every disk, NVMe included (KSRC6). smartmontools: 5.43 on KSRC1/2 (RHEL 6),
 | 4.2 | M1 | Document enabling accounting on RHEL 7/8 (`systemctl set-property user.slice CPUAccounting=yes MemoryAccounting=yes`). |
 | 4.3 | M2 | `BashGetInfo.sh` accepts several scripts in one session (output separated by a marker line); `backend.py` splits the output and parses each part. Closes the open item in Fix status. |
 | 4.4 | M5 | Optional `Pss` per user from `smaps_rollup` on the disk-scan run only (expensive); RSS stays the default. |
+
+**Status 2026-10-15: 4.1–4.3 implemented; 4.4 skipped.**
+
+- 4.1: `TopUsers.sh` `#format=3` appends `cg_id cg_cpu_usec cg_mem_bytes
+  cg_io_read cg_io_write` (v2 `cpu.stat` / `memory.current` / `io.stat`; v1
+  `cpuacct.usage` / `memory.usage_in_bytes` / `blkio.throttle.io_service_bytes`).
+  The parser was changed first and reads formats 2 and 3. `cg_id` is the slice
+  directory's inode: when a user logs out fully, the slice and its counters
+  go, so averages are computed only within one slice (`rates.cgroup_rates`).
+  Fleet check: counters exist only on KSRC7 (RHEL 9, cgroup v2; no `io.stat`,
+  IOAccounting off). KSRC4 / KSRC6 (RHEL 7) mount v1, but accounting is off on
+  `user.slice`, so there are no per-user directories. RHEL 6 has no cgroups. The
+  dashboard shows `COALESCE(cpu_avg, cpu)` in the Users tab, footprint, history
+  and insights; server pages keep the live sample. History rows are now also
+  written when only the average is above the threshold.
+- 4.2: `Docs/Project-Overview/USER_ACCOUNTING.md` (system.conf.d `Default*Accounting`
+  + `daemon-reexec` on RHEL 7/8, `IOAccounting` on RHEL 9). Not applied to any
+  server: it changes systemd on production hosts.
+- 4.3: `collect_server()` sends one bundle that runs both scripts **in parallel**
+  (quoted here-documents fed to `bash -s`, output split on a random marker),
+  so the two CPU windows overlap and a server needs one SSH login per run. Disk-scan
+  runs keep a separate `TopUsers.sh` session, so a scan of up to 4 h never holds
+  back host metrics. Clock skew uses the bundle's final `date +%s`. Side effect:
+  the collector account's CPU now includes the host script running alongside.
+  This closes the "separate SSH sessions" open item in Fix status.
+- 4.4 skipped: `smaps_rollup` needs kernel 4.14+ (only KSRC7 among the hosts
+  reachable today), and reading other users' processes needs root, which the
+  collector does not have on KSRC7. It would add cost but no data for this fleet.
+  Revisit when hosts move to RHEL 8+.
 
 ## Phase 5 — Remaining metrics
 

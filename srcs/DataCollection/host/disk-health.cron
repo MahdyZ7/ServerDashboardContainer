@@ -1,4 +1,108 @@
-# SMART summary for the server dashboard (read-only; see Docs/Project-Overview/DISK_HEALTH.md)
-SHELL=/bin/bash
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-17 * * * * root /usr/local/sbin/disk-health >/dev/null 2>>/var/log/disk-health.log
+#!/usr/bin/env bash
+# disk-health: SMART summary per disk, cached for the unprivileged collector.
+#
+# Runs as root from cron (install: Docs/Project-Overview/DISK_HEALTH.md). It only
+# reads: smartctl -a, never self-tests or settings, and -n standby so sleeping
+# disks are not spun up. mini_monitering.sh copies the records into its output.
+#
+# Output (default /var/lib/server-monitor/disk-health.tsv, mode 0644, replaced
+# atomically): a "#disk-health format=1 written_at=<epoch> smartctl=<version>"
+# line, then one tab-separated "smart=" record per disk:
+#   device protocol model serial capacity_bytes rotation_rpm exit_status health
+#   temperature_c power_on_hours power_cycles reallocated pending offline_uncorrectable
+#   reported_uncorrect crc_errors media_errors percentage_used available_spare
+#   spare_threshold data_written_bytes
+# Empty = not reported by this disk. health: passed, failed, standby, unsupported
+# or unknown. exit_status is smartctl's bitmask (8 failing, 16 prefail attribute
+# at threshold, 64 errors in the error log, 128 self-test errors).
+# smartctl's text output is parsed (not --json) so 5.43 on RHEL 6 works too.
+
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+OUT=${1:-/var/lib/server-monitor/disk-health.tsv}
+DEVICE_TIMEOUT=60
+SMARTCTL=${SMARTCTL:-smartctl}  # tests point this at a stub
+
+command -v "$SMARTCTL" >/dev/null 2>&1 || { echo "disk-health: smartctl not installed" >&2; exit 1; }
+mkdir -p "$(dirname "$OUT")" || exit 1
+TMP=$(mktemp "$OUT.XXXXXX") || exit 1
+trap 'rm -f "$TMP"' EXIT
+
+summarize() {
+	awk -F'\t' -v dev="$1" -v rc="$2" '
+		function num(s) { gsub(/,/, "", s); return match(s, /^-?[0-9]+/) ? substr(s, RSTART, RLENGTH) : "" }
+		function after(s) { sub(/^[^:]*:[ \t]*/, "", s); return s }
+		{ sub(/\r$/, "") }
+		/^Device Model:|^Model Number:|^Product:/      { if (model == "") { model = after($0); sub(/ +$/, "", model) } }
+		/^Vendor:/                                      { vendor = after($0); sub(/ +$/, "", vendor) }
+		/^Serial [Nn]umber:/                            { serial = after($0); sub(/ +$/, "", serial) }
+		/^User Capacity:|^Total NVM Capacity:|^Namespace 1 Size\/Capacity:/ {
+			if (capacity == "") capacity = num(after($0)) }
+		/^Rotation Rate:/                               { r = after($0); rotation = (r ~ /Solid State/) ? 0 : num(r) }
+		/SMART support is: *Unavailable|does not support SMART|Device is in STANDBY/ {
+			health = ($0 ~ /STANDBY/) ? "standby" : "unsupported" }
+		/SMART overall-health self-assessment test result:/ { health = ($0 ~ /PASSED/) ? "passed" : "failed" }
+		/^SMART Health Status:/                         { health = ($0 ~ /OK/) ? "passed" : "failed" }
+		/^SMART\/Health Information \(NVMe/             { proto = "nvme" }
+		/^ATA Version is:|^SMART Attributes Data Structure/ { proto = "ata" }
+		/^Transport protocol:/                          { if (proto == "") proto = "scsi" }
+		# NVMe health log and SCSI pages
+		/^Temperature:/                                 { if (temp == "") temp = num(after($0)) }
+		/^Current Drive Temperature:/                   { temp = num(after($0)) }
+		/^Power On Hours:/                              { hours = num(after($0)) }
+		/^Accumulated power on time, hours:minutes/     { s = $0; sub(/.*minutes */, "", s); hours = num(s) }
+		/^Power Cycles:/                                { cycles = num(after($0)) }
+		/^Accumulated start-stop cycles:/               { cycles = num(after($0)) }
+		/^Media and Data Integrity Errors:/             { media = num(after($0)) }
+		/^Percentage Used:/                             { used = num(after($0)) }
+		/^Available Spare:/                             { spare = num(after($0)) }
+		/^Available Spare Threshold:/                   { spare_thr = num(after($0)) }
+		/^Data Units Written:/                          { w = num(after($0)); if (w != "") written = sprintf("%.0f", w * 512000) }
+		/^Elements in grown defect list:/               { realloc = num(after($0)) }
+		# ATA attribute table: ID NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW
+		$0 ~ /^ *[0-9]+ [A-Za-z0-9_-]+ +0x[0-9a-fA-F]+ / {
+			split($0, a, " "); id = a[1]; name = a[2]; value = a[4] + 0; raw = num(a[10])
+			if (id == 5) realloc = raw
+			else if (id == 9) hours = raw
+			else if (id == 12) cycles = raw
+			else if (id == 187) uncorrect = raw
+			else if (id == 197) pending = raw
+			else if (id == 198) offline = raw
+			else if (id == 199) crc = raw
+			else if ((id == 194 || id == 190) && temp == "") temp = raw
+			if (name ~ /Wear_Leveling_Count|Media_Wearout_Indicator|SSD_Life_Left|Percent_Lifetime_Remain/ && value <= 100 && used == "")
+				used = 100 - value
+			if (name == "Available_Reservd_Space") { spare = value; spare_thr = a[6] + 0 }
+			if (name == "Total_LBAs_Written" && raw != "") written = sprintf("%.0f", raw * 512)
+		}
+		END {
+			if (model == "") model = vendor
+			if (proto == "nvme") rotation = 0
+			# Without SMART the readings (VMware reports 0 C) mean nothing
+			if (health == "unsupported") temp = hours = cycles = ""
+			if (health == "") health = (int(rc / 2) % 2) ? "unknown" : (proto == "" ? "unsupported" : "unknown")
+			gsub(/\t/, " ", model); gsub(/\t/, " ", serial)
+			printf "smart=%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				dev, proto, model, serial, capacity, rotation, rc, health, temp, hours, cycles,
+				realloc, pending, offline, uncorrect, crc, media, used, spare, spare_thr, written
+		}'
+}
+
+version=$("$SMARTCTL" --version 2>/dev/null | awk 'NR == 1 {print $2}')
+printf '#disk-health format=1 written_at=%s smartctl=%s\n' "$(date +%s)" "$version" > "$TMP"
+
+# One line per device: "/dev/sda -d sat # ..." (RAID members appear as "-d megaraid,N")
+"$SMARTCTL" --scan-open 2>/dev/null | while read -r dev opt type _; do
+	case $dev in /dev/*) ;; *) continue ;; esac
+	args=("$dev")
+	name=${dev##*/}
+	if [ "$opt" = "-d" ] && [ -n "$type" ]; then
+		args+=(-d "$type")
+		case $type in *,*) name="$name:$type" ;; esac
+	fi
+	out=$(timeout "$DEVICE_TIMEOUT" "$SMARTCTL" -a -n standby "${args[@]}" 2>&1 </dev/null)
+	rc=$?
+	printf '%s\n' "$out" | summarize "$name" "$rc"
+done >> "$TMP"
+
+chmod 0644 "$TMP" && mv -f "$TMP" "$OUT"

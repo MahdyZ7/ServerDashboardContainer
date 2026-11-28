@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# hardware-info: memory module summary, cached for the unprivileged collector.
+#
+# Runs as root from cron (install: Docs/Project-Overview/HARDWARE_INFO.md). It only
+# reads the firmware's SMBIOS tables (dmidecode -t 16 -t 17); mini_monitering.sh
+# copies the keys into the server's inventory.
+#
+# Output (default /var/lib/server-monitor/hardware-info.tsv, mode 0644, replaced
+# atomically): a "#hardware-info format=1 written_at=<epoch> dmidecode=<version>"
+# line, then key=value lines (empty = not reported by the firmware):
+#   mem_type         DDR4, DDR5, ... ("mixed" if the modules differ)
+#   mem_speed_mts    speed the memory runs at (Configured Memory Speed), slowest module
+#   mem_rated_mts    speed the modules are rated for, slowest module
+#   mem_ecc          Error Correction Type of the system memory array(s): None,
+#                    Single-bit ECC, Multi-bit ECC, CRC, ... ("mixed" if they differ)
+#   mem_ecc_dimms    1 = every module has check bits (total width > data width), 0 = not
+#   dimms_populated  modules installed
+#   dimm_slots       module slots on the system memory array(s)
+
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+OUT=${1:-/var/lib/server-monitor/hardware-info.tsv}
+DMIDECODE=${DMIDECODE:-dmidecode}  # tests point this at a stub
+
+command -v "$DMIDECODE" >/dev/null 2>&1 || { echo "hardware-info: dmidecode not installed" >&2; exit 1; }
+mkdir -p "$(dirname "$OUT")" || exit 1
+TMP=$(mktemp "$OUT.XXXXXX") || exit 1
+trap 'rm -f "$TMP"' EXIT
+
+dmi=$("$DMIDECODE" -t 16 -t 17 2>/dev/null) || { echo "hardware-info: dmidecode failed" >&2; exit 1; }
+version=$("$DMIDECODE" --version 2>/dev/null | head -n 1)
+
+{
+	printf '#hardware-info format=1 written_at=%s dmidecode=%s\n' "$(date +%s)" "$version"
+	# One record per blank-line separated paragraph: a "Handle" line, the record
+	# name, then indented "Key: Value" lines
+	printf '%s\n' "$dmi" | awk '
+		BEGIN { RS = ""; FS = "\n" }
+		function merge(have, v) { return have == "" || have == v ? v : "mixed" }
+		function lowest(have, v) { v += 0; return v > 0 && (have == "" || v < have) ? v : have }
+		{
+			kind = ""; split("", v)
+			for (i = 1; i <= NF; i++) {
+				line = $i; sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line)
+				if (line == "Physical Memory Array") kind = "array"
+				else if (line == "Memory Device") kind = "dimm"
+				else if ((p = index(line, ": ")) > 0) v[substr(line, 1, p - 1)] = substr(line, p + 2)
+			}
+			if (kind == "array" && v["Use"] == "System Memory") {
+				slots += v["Number Of Devices"]
+				ecc = merge(ecc, v["Error Correction Type"])
+			} else if (kind == "dimm") {
+				size = v["Size"]
+				if (size == "" || size ~ /^(No Module|Not Installed|0 )/) next
+				populated++
+				if (v["Type"] != "" && v["Type"] !~ /^(Unknown|Other)$/) type = merge(type, v["Type"])
+				# dmidecode before 3.0 calls it "Configured Clock Speed" and prints MHz
+				conf = ("Configured Memory Speed" in v) ? v["Configured Memory Speed"] : v["Configured Clock Speed"]
+				speed = lowest(speed, conf)
+				rated = lowest(rated, v["Speed"])
+				total = v["Total Width"] + 0; data = v["Data Width"] + 0
+				if (total > 0 && data > 0) { if (total > data) checked++; else unchecked++ }
+			}
+		}
+		END {
+			print "mem_type=" type
+			print "mem_speed_mts=" speed
+			print "mem_rated_mts=" rated
+			print "mem_ecc=" ecc
+			print "mem_ecc_dimms=" (checked && !unchecked ? 1 : (unchecked ? 0 : ""))
+			print "dimms_populated=" (populated + 0)
+			print "dimm_slots=" (slots ? slots : "")
+		}'
+} > "$TMP"
+
+chmod 0644 "$TMP" && mv -f "$TMP" "$OUT"

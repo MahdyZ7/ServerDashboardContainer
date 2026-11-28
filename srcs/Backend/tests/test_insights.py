@@ -5,7 +5,8 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.insights import build_attention_items, parse_size_gb, rank_placement  # noqa: E402
+from utils.insights import (build_attention_items, hardware_profile, memory_ecc, parse_size_gb,  # noqa: E402
+                            rank_placement, short_cpu_model)
 
 NOW = datetime(2026, 10, 1, 12, 0)
 THRESHOLDS = {"disk_warning": 85, "disk_critical": 95, "memory_warning": 85, "memory_critical": 95}
@@ -89,6 +90,52 @@ def test_placement_prefers_absolute_headroom_and_skips_offline():
     assert [r["server_name"] for r in ranked] == ["big", "small", "gone"]
     assert ranked[0]["best_for"] == "both"
     assert ranked[-1]["available"] is False and ranked[-1]["score"] == 0
+
+
+def test_placement_requirements_move_unfit_servers_last_with_reasons():
+    old = server("old", isa_level=2, edac_loaded=True, ram_total="512G", ram_used="16G")
+    new = server("new", isa_level=4, mem_ecc="None", ram_total="64G", ram_used="16G")
+    vm = server("vm", isa_level=3, virtual_machine=True, edac_loaded=True)
+    ranked = rank_placement([old, new, vm], NOW, {"min_isa_level": 3, "ecc": True})
+    assert [r["server_name"] for r in ranked] == ["old", "new", "vm"]  # none fits: input order kept
+    by = {r["server_name"]: r for r in ranked}
+    assert by["old"]["unmet"] == ["x86-64-v2, needs x86-64-v3"]
+    assert by["new"]["unmet"] == ["no ECC memory"]
+    assert by["vm"]["unmet"] == ["ECC unknown"]  # a VM's memory is the host's
+    assert not any(r["eligible"] or r.get("best_for") or r["score"] for r in ranked)
+
+    ranked = rank_placement([old, new], NOW, {"min_free_ram_gb": 100})
+    assert [r["server_name"] for r in ranked] == ["old", "new"]
+    assert ranked[0]["best_for"] == "both" and ranked[1]["unmet"] == ["48 GB free, needs 100 GB"]
+
+
+def test_placement_weighs_clock_and_treats_unknown_clock_as_average():
+    fast = server("fast", cpu_base_mhz=3900, cpu_max_mhz=4000)
+    slow = server("slow", cpu_base_mhz=2600, cpu_max_mhz=4500)  # turbo does not count
+    unknown = server("unknown")
+    ranked = rank_placement([slow, unknown, fast], NOW)
+    assert [r["server_name"] for r in ranked] == ["fast", "unknown", "slow"]
+    assert ranked[0]["score"] == 100 and ranked[0]["clock_ghz"] == 3.9
+    # Equal capacity, no clocks known: cores and RAM keep their full weight
+    assert rank_placement([server("a"), server("b")], NOW)[0]["score"] == 100
+
+
+def test_memory_ecc_verdict():
+    assert memory_ecc({"edac_loaded": True}) == "yes"
+    assert memory_ecc({"mem_ecc": "Multi-bit ECC"}) == "yes"
+    assert memory_ecc({"mem_ecc": "None", "edac_loaded": False}) == "no"
+    assert memory_ecc({"edac_loaded": False}) is None  # no driver is not proof of no ECC
+    assert memory_ecc({"virtual_machine": True, "mem_ecc": "None"}) is None
+
+
+def test_hardware_profile_display_values():
+    hw = hardware_profile({"cpu_model": "Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz", "cpu_base_mhz": 2200,
+                           "cpu_max_mhz": 3000, "l3_cache_kb": 25600, "isa_level": 2, "cpu_extensions": "avx"})
+    assert (hw["cpu_model"], hw["cpu_base_ghz"], hw["cpu_max_ghz"], hw["l3_cache_mb"]) == \
+        ("Intel Xeon E5-2660 v2", 2.2, 3.0, 25.0)
+    assert (hw["isa_name"], hw["cpu_extensions"]) == ("x86-64-v2", ["avx"])
+    assert short_cpu_model("AMD EPYC 7543 32-Core Processor") == "AMD EPYC 7543"
+    assert hardware_profile({})["isa_name"] is None
 
 
 def mount(point, use, fstype="xfs", source=None, inodes=1.0):

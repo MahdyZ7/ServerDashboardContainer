@@ -60,3 +60,26 @@ def network_rates(prev: Optional[Dict], cur: Dict, elapsed: Optional[float]) -> 
         "rx_dropped_delta": d["rx_dropped"],
         "tx_dropped_delta": d["tx_dropped"],
     }
+
+
+CGROUP_RATE_FIELDS = ["cpu_avg", "io_read_avg_bps", "io_write_avg_bps"]
+
+
+def cgroup_rates(prev: Optional[Dict], cur: Dict, elapsed: Optional[float]) -> Dict:
+    """Per-user averages since the previous run from the user's slice counters.
+
+    Counters only compare within one slice (same cg_id): a user who logged out
+    completely and back in has a new slice whose counters started again at zero.
+    cpu_avg is percent of one CPU, like the sampled `cpu`.
+    """
+    rates = dict.fromkeys(CGROUP_RATE_FIELDS)
+    if prev is None or cur.get("cg_id") is None or prev.get("cg_id") != cur["cg_id"]:
+        return rates
+    d = counter_deltas(prev, cur, elapsed, ["cg_cpu_usec"])
+    if d is not None:
+        rates["cpu_avg"] = round(d["cg_cpu_usec"] / (elapsed * 1e6) * 100, 2)
+    d = counter_deltas(prev, cur, elapsed, ["cg_io_read", "cg_io_write"])
+    if d is not None:
+        rates["io_read_avg_bps"] = round(d["cg_io_read"] / elapsed)
+        rates["io_write_avg_bps"] = round(d["cg_io_write"] / elapsed)
+    return rates

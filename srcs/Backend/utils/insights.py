@@ -569,15 +569,103 @@ def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:
     return f"Find the largest directories (du -xh {mount} --max-depth=2 | sort -h) and archive or clean up."
 
 
-def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+ISA_NAMES = {1: "x86-64", 2: "x86-64-v2", 3: "x86-64-v3", 4: "x86-64-v4"}
+# Share of the placement score from the CPU clock (per-core speed); cores and RAM split the rest
+CLOCK_WEIGHT = 0.2
+
+
+def short_cpu_model(model: Optional[str]) -> Optional[str]:
+    """'Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz' -> 'Intel Xeon E5-2660 v2'."""
+    if not model:
+        return None
+    m = re.sub(r"\((R|TM|tm|r)\)", "", model)
+    m = re.sub(r"\s*@.*$|\b(CPU|Processor)\b|\b\d+-Core\b", "", m)
+    return re.sub(r"\s+", " ", m).strip() or model
+
+
+def memory_ecc(s: Dict[str, Any]) -> Optional[str]:
+    """'yes', 'no' or None (unknown). A registered EDAC memory controller or an ECC
+    memory array in the firmware tables means yes; an array without error correction
+    means no. A VM cannot tell: its memory is the host's."""
+    if s.get("virtual_machine"):
+        return None
+    if s.get("edac_loaded"):
+        return "yes"
+    ecc = (s.get("mem_ecc") or "").lower()
+    if "ecc" in ecc or ecc == "crc":
+        return "yes"
+    return "no" if ecc == "none" else None
+
+
+def _ghz(mhz: Any) -> Optional[float]:
+    return round(float(mhz) / 1000, 2) if mhz else None
+
+
+def hardware_profile(s: Dict[str, Any]) -> Dict[str, Any]:
+    """CPU, memory and software facts from server_inventory, ready to display."""
+    isa = int(s["isa_level"]) if s.get("isa_level") else None
+    l3 = s.get("l3_cache_kb")
+    return {
+        "cpu_model": short_cpu_model(s.get("cpu_model")),
+        "cpu_model_full": s.get("cpu_model"),
+        "cpu_vendor": s.get("cpu_vendor"),
+        "cpu_base_ghz": _ghz(s.get("cpu_base_mhz")),
+        "cpu_max_ghz": _ghz(s.get("cpu_max_mhz")),
+        "l3_cache_mb": round(l3 / 1024, 1) if l3 else None,
+        "isa_level": isa,
+        "isa_name": ISA_NAMES.get(isa),
+        "cpu_extensions": [e for e in (s.get("cpu_extensions") or "").split(",") if e],
+        "virtual_machine": s.get("virtual_machine"),
+        "physical_cpus": s.get("physical_cpus"),
+        "mem_type": s.get("mem_type"),
+        "mem_speed_mts": s.get("mem_speed_mts"),
+        "mem_rated_mts": s.get("mem_rated_mts"),
+        "dimms_populated": s.get("dimms_populated"),
+        "dimm_slots": s.get("dimm_slots"),
+        "ecc": memory_ecc(s),
+        "kernel_release": s.get("kernel_release"),
+        "glibc_version": s.get("glibc_version"),
+        "nofile_soft": s.get("nofile_soft"),
+        "nofile_hard": s.get("nofile_hard"),
+        "nproc_soft": s.get("nproc_soft"),
+    }
+
+
+def _unmet(hw: Dict[str, Any], free_ram: Optional[float], req: Dict[str, Any]) -> List[str]:
+    """Why a server does not meet the job's requirements (empty = it does)."""
+    unmet = []
+    need_isa = req.get("min_isa_level")
+    if need_isa:
+        if hw["isa_level"] is None:
+            unmet.append("instruction set unknown")
+        elif hw["isa_level"] < need_isa:
+            unmet.append(f"{hw['isa_name']}, needs {ISA_NAMES[need_isa]}")
+    if req.get("ecc") and hw["ecc"] != "yes":
+        unmet.append("no ECC memory" if hw["ecc"] == "no" else "ECC unknown")
+    need_ram = req.get("min_free_ram_gb")
+    if need_ram and (free_ram is None or free_ram < need_ram):
+        unmet.append(f"{free_ram or 0:.0f} GB free, needs {need_ram:g} GB")
+    return unmet
+
+
+def rank_placement(servers: List[Dict[str, Any]], now: datetime,
+                   requirements: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
     Rank servers by spare capacity for a new job.
 
     Free cores use the 5-minute load average rather than cpu_usage_percent,
     which is a short instantaneous sample and too noisy for placement. The score
-    (0-100) weighs free cores and free RAM equally, relative to the server
-    with the most of each.
+    (0-100) weighs free cores and free RAM equally, relative to the server with
+    the most of each, plus CLOCK_WEIGHT for the CPU clock relative to the fastest:
+    EDA steps such as synthesis, timing and simulation are largely single-threaded.
+    The base clock is used because every server reports it the same way (turbo
+    clocks are missing with older cpufreq drivers); a server without it gets the average.
+
+    requirements (all optional): min_isa_level (1-4), ecc (True = ECC memory
+    required), min_free_ram_gb. Servers that miss one are listed after those that
+    meet them, with the reasons in `unmet`, and never get a score or a star.
     """
+    req = requirements or {}
     ranked = []
     for s in servers:
         age = minutes_since(s.get("timestamp"), now)
@@ -588,10 +676,14 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[st
         free_cores = max(0.0, vcpus - load)
         free_ram = max(0.0, ram_total - ram_used) if ram_total is not None and ram_used is not None else None
         available = age is not None and age <= STALE_AFTER_MINUTES and _num(s.get("disk_percentage")) < 98
+        hw = hardware_profile(s)
+        unmet = _unmet(hw, free_ram, req)
 
         ranked.append({
             "server_name": s["server_name"],
             "available": available,
+            "eligible": available and not unmet,
+            "unmet": unmet,
             "score": 0,
             "free_cores": round(free_cores, 1),
             "virtual_cpus": int(vcpus),
@@ -600,17 +692,25 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[st
             "ram_total_gb": round(ram_total, 1) if ram_total is not None else None,
             "sessions": int(_num(s.get("logged_users"))),
             "disk_percentage": int(_num(s.get("disk_percentage"))),
+            "clock_ghz": hw["cpu_base_ghz"] or hw["cpu_max_ghz"],
+            "hardware": hw,
         })
 
-    # Score absolute headroom against the roomiest available server, so a large
+    # Score absolute headroom against the roomiest eligible server, so a large
     # host with lots of spare capacity outranks a small idle one.
-    candidates = [r for r in ranked if r["available"]]
+    candidates = [r for r in ranked if r["eligible"]]
     max_cores = max((r["free_cores"] for r in candidates), default=0) or 1
     max_ram = max((r["free_ram_gb"] or 0 for r in candidates), default=0) or 1
+    clocks = [r["clock_ghz"] for r in candidates if r["clock_ghz"]]
+    clock_weight = CLOCK_WEIGHT if clocks else 0.0
+    max_clock = max(clocks, default=1)
+    mean_clock = sum(clocks) / len(clocks) if clocks else 0
+    share = (1 - clock_weight) / 2
     for r in candidates:
-        r["score"] = round(100 * (0.5 * r["free_cores"] / max_cores + 0.5 * (r["free_ram_gb"] or 0) / max_ram))
+        r["score"] = round(100 * (share * r["free_cores"] / max_cores + share * (r["free_ram_gb"] or 0) / max_ram
+                                  + clock_weight * (r["clock_ghz"] or mean_clock) / max_clock))
 
-    ranked.sort(key=lambda r: (not r["available"], -r["score"]))
+    ranked.sort(key=lambda r: (not r["eligible"], not r["available"], -r["score"]))
 
     if candidates:
         max(candidates, key=lambda r: r["free_cores"])["best_for"] = "cpu"
