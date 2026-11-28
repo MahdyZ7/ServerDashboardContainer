@@ -1,0 +1,6 @@
+	# Memory module summary for the server dashboard (read-only; see Docs/Project-Overview/HARDWARE_INFO.md)
+	# Modules only change with the power off, so after each boot and once a day is plenty
+	SHELL=/bin/bash
+	PATH=/usr/sbin:/usr/bin:/sbin:/bin
+	@reboot root /usr/local/sbin/hardware-info >/dev/null 2>>/var/log/hardware-info.log
+	41 3 * * * root /usr/local/sbin/hardware-info >/dev/null 2>>/var/log/hardware-info.log

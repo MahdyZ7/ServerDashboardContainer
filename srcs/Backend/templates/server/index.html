@@ -17,7 +17,7 @@
     <section class="server-page" id="server-page" data-server="{{ server.name }}" aria-labelledby="server-heading">
         <header class="section-head server-head">
             <div>
-                <p class="kicker">{{ server.host or 'Server' }}</p>
+                <p class="kicker">{{ server.host or 'Server' }}{% if server.ip %} · {{ server.ip }}{% endif %}</p>
                 <h2 id="server-heading">{{ server.name }}</h2>
                 <p class="section-deck" id="server-lede" aria-live="polite">Loading the latest collection…</p>
             </div>

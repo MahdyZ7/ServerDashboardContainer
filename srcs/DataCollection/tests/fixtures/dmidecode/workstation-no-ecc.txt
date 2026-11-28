@@ -1,0 +1,53 @@
+# dmidecode 3.5
+
+Handle 0x003E, DMI type 16, 23 bytes
+Physical Memory Array
+	Location: System Board Or Motherboard
+	Use: System Memory
+	Error Correction Type: None
+	Maximum Capacity: 768 GB
+	Error Information Handle: Not Provided
+	Number Of Devices: 4
+
+Handle 0x0040, DMI type 17, 84 bytes
+Memory Device
+	Array Handle: 0x003E
+	Error Information Handle: Not Provided
+	Total Width: 64 bits
+	Data Width: 64 bits
+	Size: 16 GB
+	Form Factor: DIMM
+	Set: None
+	Locator: DIMM_A1
+	Bank Locator: NODE 1
+	Type: DDR5
+	Type Detail: Synchronous Registered (Buffered)
+	Speed: 4800 MT/s
+	Manufacturer: Samsung
+	Serial Number: 1234ABCD
+	Part Number: M393A4K40CB2-CTD
+	Rank: 2
+	Configured Memory Speed: 4400 MT/s
+	Minimum Voltage: 1.2 V
+
+Handle 0x0041, DMI type 17, 84 bytes
+Memory Device
+	Array Handle: 0x003E
+	Error Information Handle: Not Provided
+	Total Width: 64 bits
+	Data Width: 64 bits
+	Size: 16 GB
+	Form Factor: DIMM
+	Set: None
+	Locator: DIMM_B1
+	Bank Locator: NODE 1
+	Type: DDR5
+	Type Detail: Synchronous Registered (Buffered)
+	Speed: 4800 MT/s
+	Manufacturer: Samsung
+	Serial Number: 1234ABCD
+	Part Number: M393A4K40CB2-CTD
+	Rank: 2
+	Configured Memory Speed: 4400 MT/s
+	Minimum Voltage: 1.2 V
+

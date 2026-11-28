@@ -18,7 +18,8 @@ import requests
 from flask_config import Config, KU_COLORS, DASHBOARD_CONFIG, FONTS, PERFORMANCE_THRESHOLDS
 from blueprints.dashboard import dashboard_bp
 from utils.insights import (SEVERITY_ORDER, STALE_AFTER_MINUTES, build_attention_items,
-                            build_license_items, format_held, license_validity, rank_placement)
+                            build_license_items, format_held, hardware_profile, license_validity,
+                            rank_placement)
 from utils.server_page import (build_capacity, build_fleet, build_sessions, configured_servers,
                                resolve_server, server_status, top_accounts)
 
@@ -51,6 +52,34 @@ def get_db_connection():
 
 
 # Newest server_metrics row per server (one row even when timestamps tie)
+# Kept once per server in server_inventory, not per run (see _with_inventory)
+INVENTORY_COLUMNS = ("architecture", "operating_system", "physical_cpus", "cpu_vendor", "cpu_model",
+                     "cpu_base_mhz", "cpu_max_mhz", "l3_cache_kb", "isa_level", "cpu_extensions",
+                     "virtual_machine", "kernel_release", "glibc_version", "nofile_soft", "nofile_hard",
+                     "nproc_soft", "edac_loaded", "mem_type", "mem_speed_mts", "mem_rated_mts", "mem_ecc",
+                     "mem_ecc_dimms", "dimms_populated", "dimm_slots")
+
+
+def placement_requirements(args) -> dict:
+    """Job requirements from query parameters: min_isa (1-4), ecc (1/true),
+    min_free_ram_gb. Anything missing or malformed is no requirement."""
+    req = {}
+    try:
+        isa = int(args.get("min_isa", 0))
+        if 1 <= isa <= 4:
+            req["min_isa_level"] = isa
+    except ValueError:
+        pass
+    if args.get("ecc", "").lower() in ("1", "true", "yes"):
+        req["ecc"] = True
+    try:
+        ram = float(args.get("min_free_ram_gb", 0))
+        if 0 < ram < 1e6:
+            req["min_free_ram_gb"] = ram
+    except ValueError:
+        pass
+    return req
+
 LATEST_METRICS_SQL = """
 SELECT DISTINCT ON (server_name) *
 FROM server_metrics
@@ -149,14 +178,17 @@ def create_app(config_class=Config):
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            cursor.execute(LATEST_METRICS_SQL)
-            columns = [desc[0] for desc in cursor.description]
-            metrics = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            metrics = _with_inventory(cursor, _fetch_dicts(cursor, LATEST_METRICS_SQL))
+            addresses = {s["name"]: s for s in configured_servers()}
 
             # Convert datetime objects to ISO format strings
             for metric in metrics:
+                configured = addresses.get(metric["server_name"], {})
+                metric["host"] = configured.get("host")
+                metric["ip_address"] = configured.get("ip")
                 if "timestamp" in metric and metric["timestamp"]:
                     metric["timestamp"] = metric["timestamp"].isoformat()
+                metric["hardware"] = hardware_profile(metric)
 
             return jsonify({"success": True, "data": metrics, "count": len(metrics)})
         except Exception as e:
@@ -226,11 +258,11 @@ def create_app(config_class=Config):
             cursor = conn.cursor()
 
             query = """
-            SELECT server_name, username, cpu, mem, disk, process_count,
+            SELECT server_name, username, COALESCE(cpu_avg, cpu) AS cpu, cpu AS cpu_sample, cpu_avg, mem, disk, process_count,
                    top_process, last_login, full_name, timestamp,
                    rss_kb, io_read_bps, io_write_bps, disk_collected_at
             FROM top_users
-            ORDER BY server_name, cpu DESC
+            ORDER BY server_name, COALESCE(cpu_avg, cpu) DESC
             """
 
             cursor.execute(query)
@@ -284,11 +316,11 @@ def create_app(config_class=Config):
             cursor = conn.cursor()
 
             query = """
-            SELECT username, cpu, mem, disk, process_count,
+            SELECT username, COALESCE(cpu_avg, cpu) AS cpu, cpu AS cpu_sample, cpu_avg, mem, disk, process_count,
                    top_process, last_login, full_name, timestamp
             FROM top_users
             WHERE server_name = %s
-            ORDER BY cpu DESC
+            ORDER BY COALESCE(cpu_avg, cpu) DESC
             """
 
             cursor.execute(query, (server_name,))
@@ -373,7 +405,7 @@ def create_app(config_class=Config):
                     {"success": False, "error": f"No data found for server {server_name}"}
                 ), 404
 
-            metric = dict(zip(columns, result))
+            metric = _with_inventory(cursor, [dict(zip(columns, result))])[0]
 
             # Convert datetime objects to ISO format strings
             if "timestamp" in metric and metric["timestamp"]:
@@ -420,9 +452,7 @@ def create_app(config_class=Config):
             cursor = conn.cursor()
 
             # Get latest metrics for all servers
-            cursor.execute(LATEST_METRICS_SQL)
-            columns = [desc[0] for desc in cursor.description]
-            metrics = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            metrics = _with_inventory(cursor, _fetch_dicts(cursor, LATEST_METRICS_SQL))
 
             # Calculate statistics
             total_servers = len(metrics)
@@ -563,12 +593,37 @@ def create_app(config_class=Config):
         columns = [desc[0] for desc in cursor.description]
         return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
+    def _with_inventory(cursor, rows):
+        """Fill the INVENTORY_COLUMNS (OS, CPU model, ISA level, memory modules, ...)
+        from server_inventory. The collector stores them there once (daily and after
+        a reboot) instead of in every server_metrics row; older rows still carry their
+        own values. Columns the collector has not added yet are skipped."""
+        if not rows:
+            return rows
+        cursor.execute("SELECT to_regclass('server_inventory')")
+        if cursor.fetchone()[0] is None:
+            return rows
+        inventory = {r["server_name"]: {c: r.get(c) for c in INVENTORY_COLUMNS}
+                     for r in _fetch_dicts(cursor, "SELECT * FROM server_inventory WHERE server_name = ANY(%s)",
+                                           ([row["server_name"] for row in rows],))}
+        for row in rows:
+            for column, value in inventory.get(row["server_name"], {}).items():
+                if value is not None:
+                    row[column] = value
+        return rows
+
     # Rows from one collection run share a timestamp (one transaction), so the
     # latest run per server is the rows at that server's newest timestamp.
     DETAIL_TABLES = {"filesystems": "server_filesystems", "disk-io": "server_disk_io",
-                     "network": "server_network", "services": "server_services"}
+                     "network": "server_network", "services": "server_services",
+                     "raid": "server_md_arrays", "disks": "server_disk_state",
+                     "fs-errors": "server_fs_errors", "temperatures": "server_temperatures"}
 
     def _latest_detail_rows(cursor, table, server_name=None):
+        # Newer tables exist only once the collector has run its schema setup
+        cursor.execute("SELECT to_regclass(%s)", (table,))
+        if cursor.fetchone()[0] is None:
+            return []
         return _fetch_dicts(cursor, f"""
             SELECT d.* FROM {table} d
             JOIN (SELECT server_name, MAX(timestamp) AS ts FROM {table}
@@ -578,6 +633,30 @@ def create_app(config_class=Config):
               ON d.server_name = latest.server_name AND d.timestamp = latest.ts
             ORDER BY d.server_name, d.id
         """, (server_name,) if server_name else None)
+
+    def _disk_health_rows(cursor, server_name=None):
+        """Latest SMART row per disk (by serial) seen in the last day, with the
+        oldest values from the last 7 days as *_before for growth checks."""
+        cursor.execute("SELECT to_regclass('server_disk_health')")
+        if cursor.fetchone()[0] is None:
+            return []
+        where = "AND server_name = %s" if server_name else ""
+        return _fetch_dicts(cursor, f"""
+            SELECT l.*, o.reallocated AS reallocated_before, o.pending AS pending_before,
+                   o.media_errors AS media_errors_before, o.crc_errors AS crc_errors_before,
+                   o.observed_at AS before_at
+            FROM (SELECT DISTINCT ON (server_name, COALESCE(serial, device)) * FROM server_disk_health
+                  WHERE observed_at > NOW() - INTERVAL '1 day' {where}
+                  ORDER BY server_name, COALESCE(serial, device), observed_at DESC) l
+            LEFT JOIN (SELECT DISTINCT ON (server_name, COALESCE(serial, device))
+                              server_name, COALESCE(serial, device) AS disk_key,
+                              reallocated, pending, media_errors, crc_errors, observed_at
+                       FROM server_disk_health
+                       WHERE observed_at > NOW() - INTERVAL '7 days' {where}
+                       ORDER BY server_name, COALESCE(serial, device), observed_at) o
+              ON o.server_name = l.server_name AND o.disk_key = COALESCE(l.serial, l.device)
+            ORDER BY l.server_name, l.device
+        """, (server_name, server_name) if server_name else None)
 
     def _group_by_server(rows):
         grouped = {}
@@ -645,7 +724,7 @@ def create_app(config_class=Config):
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            servers = _fetch_dicts(cursor, LATEST_METRICS_SQL)
+            servers = _with_inventory(cursor, _fetch_dicts(cursor, LATEST_METRICS_SQL))
 
             # Disk growth in percentage points per day over the last 14 days
             cursor.execute("""
@@ -659,7 +738,7 @@ def create_app(config_class=Config):
             disk_growth = {name: float(slope) for name, slope in cursor.fetchall() if slope is not None}
 
             users_by_server = {}
-            for row in _fetch_dicts(cursor, "SELECT server_name, username, cpu, mem, disk FROM top_users"):
+            for row in _fetch_dicts(cursor, "SELECT server_name, username, COALESCE(cpu_avg, cpu) AS cpu, mem, disk FROM top_users"):
                 users_by_server.setdefault(row["server_name"], []).append(row)
 
             details = {key: _group_by_server(_latest_detail_rows(cursor, table))
@@ -672,6 +751,11 @@ def create_app(config_class=Config):
                 disk_io_by_server=details["disk-io"],
                 network_by_server=details["network"],
                 services_by_server=details["services"],
+                raid_by_server=details["raid"],
+                disk_states_by_server=details["disks"],
+                fs_errors_by_server=details["fs-errors"],
+                temperatures_by_server=details["temperatures"],
+                disk_health_by_server=_group_by_server(_disk_health_rows(cursor)),
                 collection_errors=_collection_errors(cursor),
             ) + build_license_items(*_current_licenses(cursor), now,
                                     validity=_license_validity(cursor, now.date()))
@@ -693,14 +777,16 @@ def create_app(config_class=Config):
 
     @app.route("/api/insights/placement", methods=["GET"])
     def get_placement():
-        """Servers ranked by spare CPU and memory for starting a new job."""
+        """Servers ranked by spare CPU, memory and clock for starting a new job.
+        Optional filters: ?min_isa=3&ecc=1&min_free_ram_gb=64 (see placement_requirements)."""
         conn = None
         cursor = None
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
-            servers = _fetch_dicts(cursor, LATEST_METRICS_SQL)
-            return jsonify({"success": True, "data": rank_placement(servers, datetime.now())})
+            servers = _with_inventory(cursor, _fetch_dicts(cursor, LATEST_METRICS_SQL))
+            return jsonify({"success": True, "data": rank_placement(servers, datetime.now(),
+                                                                      placement_requirements(request.args))})
         except Exception as e:
             logger.error(f"Error ranking placement: {e}", exc_info=True)
             return jsonify({"success": False, "error": str(e)}), 500
@@ -719,7 +805,7 @@ def create_app(config_class=Config):
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
-            servers = _fetch_dicts(cursor, LATEST_METRICS_SQL)
+            servers = _with_inventory(cursor, _fetch_dicts(cursor, LATEST_METRICS_SQL))
             # Session and mount rows share their run's server_metrics timestamp
             latest_run = """
                 JOIN (SELECT DISTINCT ON (server_name) server_name, timestamp FROM server_metrics
@@ -731,7 +817,7 @@ def create_app(config_class=Config):
             now = datetime.now()
             rows = build_fleet(servers, _group_by_server(sessions), _group_by_server(mounts),
                                now, PERFORMANCE_THRESHOLDS, [c["name"] for c in configured_servers()],
-                               _collection_errors(cursor))
+                               _collection_errors(cursor), placement_requirements(request.args))
             return jsonify({"success": True, "data": rows, "count": len(rows),
                             "generated_at": now.isoformat()})
         except Exception as e:
@@ -752,7 +838,7 @@ def create_app(config_class=Config):
             conn = get_db_connection()
             cursor = conn.cursor()
             rows = _fetch_dicts(cursor, """
-                SELECT server_name, username, full_name, cpu, mem, disk, process_count,
+                SELECT server_name, username, full_name, COALESCE(cpu_avg, cpu) AS cpu, cpu AS cpu_sample, cpu_avg, mem, disk, process_count,
                        top_process, last_login, io_read_bytes, io_write_bytes, timestamp
                 FROM top_users
                 WHERE LOWER(username) = LOWER(%s)
@@ -763,7 +849,7 @@ def create_app(config_class=Config):
                 return jsonify({"success": False, "message": f"No records for user '{username}'"}), 404
 
             for row in rows:
-                for key in ("cpu", "mem", "disk"):
+                for key in ("cpu", "cpu_sample", "cpu_avg", "mem", "disk"):
                     row[key] = float(row[key]) if row[key] is not None else None
                 for key in ("last_login", "timestamp"):
                     row[key] = row[key].isoformat() if row[key] else None
@@ -793,9 +879,10 @@ def create_app(config_class=Config):
             if conn:
                 conn.close()
 
-    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services):detail>", methods=["GET"])
+    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures, 'disk-health'):detail>", methods=["GET"])
     def get_server_detail(server_name, detail):
-        """Latest per-mount, per-device or per-interface rows for one server.
+        """Latest per-mount, per-device, per-interface, per-service or hardware-health
+        (RAID, disk state, ext4 errors, temperatures, SMART) rows for one server.
 
         Disk I/O and network rates are averages since the previous collection run.
         """
@@ -804,7 +891,8 @@ def create_app(config_class=Config):
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
-            rows = [_jsonable(r) for r in _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name)]
+            rows = [_jsonable(r) for r in (_disk_health_rows(cursor, server_name) if detail == "disk-health"
+                                           else _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name))]
             return jsonify({
                 "success": True,
                 "data": rows,
@@ -843,6 +931,7 @@ def create_app(config_class=Config):
             rows = _fetch_dicts(cursor, """
                 SELECT * FROM server_metrics WHERE server_name = %s ORDER BY timestamp DESC LIMIT 1
             """, (server_name,))
+            _with_inventory(cursor, rows)
             if not rows:
                 return jsonify({"success": False, "message": f"No data collected for {server_name} yet"}), 404
             metrics = rows[0]
@@ -881,6 +970,7 @@ def create_app(config_class=Config):
                     **status,
                     "collected_at": metrics["timestamp"].isoformat(),
                     "capacity": build_capacity(metrics),
+                    "hardware": hardware_profile(metrics),
                     "mounts": mounts,
                     # Collectors older than the session/mount checks write neither
                     "detail_collected": bool(mounts or sessions),
@@ -910,7 +1000,7 @@ def create_app(config_class=Config):
             conn = get_db_connection()
             cursor = conn.cursor()
             rows = _fetch_dicts(cursor, """
-                SELECT timestamp, server_name, username, cpu, mem, rss_kb, process_count,
+                SELECT timestamp, server_name, username, COALESCE(cpu_avg, cpu) AS cpu, cpu AS cpu_sample, cpu_avg, mem, rss_kb, process_count,
                        top_process, io_read_bps, io_write_bps
                 FROM top_users_history
                 WHERE LOWER(username) = LOWER(%s) AND timestamp > NOW() - %s * INTERVAL '1 hour'

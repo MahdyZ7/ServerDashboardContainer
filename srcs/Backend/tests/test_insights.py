@@ -5,7 +5,8 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.insights import build_attention_items, parse_size_gb, rank_placement  # noqa: E402
+from utils.insights import (build_attention_items, hardware_profile, memory_ecc, parse_size_gb,  # noqa: E402
+                            rank_placement, short_cpu_model)
 
 NOW = datetime(2026, 10, 1, 12, 0)
 THRESHOLDS = {"disk_warning": 85, "disk_critical": 95, "memory_warning": 85, "memory_critical": 95}
@@ -91,6 +92,52 @@ def test_placement_prefers_absolute_headroom_and_skips_offline():
     assert ranked[-1]["available"] is False and ranked[-1]["score"] == 0
 
 
+def test_placement_requirements_move_unfit_servers_last_with_reasons():
+    old = server("old", isa_level=2, edac_loaded=True, ram_total="512G", ram_used="16G")
+    new = server("new", isa_level=4, mem_ecc="None", ram_total="64G", ram_used="16G")
+    vm = server("vm", isa_level=3, virtual_machine=True, edac_loaded=True)
+    ranked = rank_placement([old, new, vm], NOW, {"min_isa_level": 3, "ecc": True})
+    assert [r["server_name"] for r in ranked] == ["old", "new", "vm"]  # none fits: input order kept
+    by = {r["server_name"]: r for r in ranked}
+    assert by["old"]["unmet"] == ["x86-64-v2, needs x86-64-v3"]
+    assert by["new"]["unmet"] == ["no ECC memory"]
+    assert by["vm"]["unmet"] == ["ECC unknown"]  # a VM's memory is the host's
+    assert not any(r["eligible"] or r.get("best_for") or r["score"] for r in ranked)
+
+    ranked = rank_placement([old, new], NOW, {"min_free_ram_gb": 100})
+    assert [r["server_name"] for r in ranked] == ["old", "new"]
+    assert ranked[0]["best_for"] == "both" and ranked[1]["unmet"] == ["48 GB free, needs 100 GB"]
+
+
+def test_placement_weighs_clock_and_treats_unknown_clock_as_average():
+    fast = server("fast", cpu_base_mhz=3900, cpu_max_mhz=4000)
+    slow = server("slow", cpu_base_mhz=2600, cpu_max_mhz=4500)  # turbo does not count
+    unknown = server("unknown")
+    ranked = rank_placement([slow, unknown, fast], NOW)
+    assert [r["server_name"] for r in ranked] == ["fast", "unknown", "slow"]
+    assert ranked[0]["score"] == 100 and ranked[0]["clock_ghz"] == 3.9
+    # Equal capacity, no clocks known: cores and RAM keep their full weight
+    assert rank_placement([server("a"), server("b")], NOW)[0]["score"] == 100
+
+
+def test_memory_ecc_verdict():
+    assert memory_ecc({"edac_loaded": True}) == "yes"
+    assert memory_ecc({"mem_ecc": "Multi-bit ECC"}) == "yes"
+    assert memory_ecc({"mem_ecc": "None", "edac_loaded": False}) == "no"
+    assert memory_ecc({"edac_loaded": False}) is None  # no driver is not proof of no ECC
+    assert memory_ecc({"virtual_machine": True, "mem_ecc": "None"}) is None
+
+
+def test_hardware_profile_display_values():
+    hw = hardware_profile({"cpu_model": "Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz", "cpu_base_mhz": 2200,
+                           "cpu_max_mhz": 3000, "l3_cache_kb": 25600, "isa_level": 2, "cpu_extensions": "avx"})
+    assert (hw["cpu_model"], hw["cpu_base_ghz"], hw["cpu_max_ghz"], hw["l3_cache_mb"]) == \
+        ("Intel Xeon E5-2660 v2", 2.2, 3.0, 25.0)
+    assert (hw["isa_name"], hw["cpu_extensions"]) == ("x86-64-v2", ["avx"])
+    assert short_cpu_model("AMD EPYC 7543 32-Core Processor") == "AMD EPYC 7543"
+    assert hardware_profile({})["isa_name"] is None
+
+
 def mount(point, use, fstype="xfs", source=None, inodes=1.0):
     return {"mount_point": point, "fstype": fstype, "source": source or f"/dev/{point.strip('/') or 'root'}",
             "use_percent": use, "inode_percent": inodes, "avail_bytes": 10 * 1024 ** 3}
@@ -121,6 +168,45 @@ def test_shared_nfs_export_reported_once():
     assert len(items) == 1
     assert items[0]["title"] == "Shared /share is 91% full"
     assert "mounted on a, b" in items[0]["detail"]
+
+
+def test_hung_export_on_every_server_is_one_critical_item():
+    hung = lambda: dict(mount("/share", None, fstype="nfs4", source="nas:/share"), state="unresponsive")
+    fs = {"a": [hung()], "b": [hung()]}
+    items = build_attention_items([server("a"), server("b")], {}, {}, THRESHOLDS, NOW,
+                                  filesystems_by_server=fs)
+    assert [(i["severity"], i["title"]) for i in items] == [("critical", "Shared /share is not responding")]
+    assert "on a, b." in items[0]["detail"]
+    assert "NFS server" in items[0]["action"]
+
+
+def test_export_hung_on_one_server_points_at_that_server_and_keeps_fill_level():
+    ok = mount("/share", 92, fstype="nfs4", source="nas:/share")
+    hung = dict(mount("/share", None, fstype="nfs4", source="nas:/share"), state="unresponsive")
+    fs = {"a": [hung], "b": [dict(ok, state="mounted")]}
+    items = build_attention_items([server("a"), server("b")], {}, {}, THRESHOLDS, NOW,
+                                  filesystems_by_server=fs)
+    by_title = {i["title"]: i for i in items}
+    assert by_title["Shared /share is not responding"]["severity"] == "warning"
+    assert "still reachable from b" in by_title["Shared /share is not responding"]["detail"]
+    assert "Shared /share is 92% full" in by_title
+
+
+def test_local_mount_hung_or_read_only():
+    fs = {"a": [dict(mount("/data", None), state="unresponsive"),
+                dict(mount("/scratch", 40), state="mounted", read_only=True),
+                dict(mount("/tools", 40, fstype="nfs4", source="nas:/tools"), state="mounted", read_only=True)]}
+    items = build_attention_items([server("a")], {}, {}, THRESHOLDS, NOW, filesystems_by_server=fs)
+    assert sorted((i["severity"], i["title"]) for i in items) == [
+        ("critical", "a /data is not responding"), ("warning", "a /scratch is read-only")]
+
+
+def test_recent_reboot_and_clock_skew():
+    items = build_attention_items([server("a", uptime_seconds=2 * 3600, clock_skew_seconds=-300),
+                                   server("b", uptime_seconds=40 * 86400, clock_skew_seconds=2)],
+                                  {}, {}, THRESHOLDS, NOW)
+    assert sorted((i["severity"], i["title"]) for i in items) == [
+        ("info", "a restarted 2.0 h ago"), ("warning", "a clock is 300 s behind")]
 
 
 def test_inode_exhaustion():
@@ -241,3 +327,121 @@ def test_license_expiry_attention_items():
         ("critical", "Cadence licenses expire in 3 days", "1 of 2 Cadence features expire on 15 Oct 2026."),
         ("warning", "Synopsys licenses expire in 25 days", "All 3 Synopsys features expire on 6 Nov 2026."),
     ]
+
+
+def _hardware(**details):
+    return build_attention_items([server("A", **details.pop("metrics", {}))], {}, {}, THRESHOLDS, NOW,
+                                 **{k: {"A": v} for k, v in details.items()})
+
+
+def test_degraded_raid1_is_critical_and_healthy_or_container_arrays_are_quiet():
+    degraded = {"array_name": "md126", "level": "raid1", "state": "clean", "raid_disks": 2,
+                "degraded": 1, "failed": 0, "sync_action": "idle", "sync_percent": None}
+    items = _hardware(raid_by_server=[degraded])
+    assert [(i["severity"], i["category"]) for i in items] == [("critical", "hardware")]
+    assert "running on 1 of 2 disks; one more disk failure loses its data" in items[0]["detail"]
+
+    healthy = dict(degraded, degraded=0)
+    assert _hardware(raid_by_server=[healthy]) == []
+
+    rebuilding = dict(degraded, sync_action="recover", sync_percent=42.0)
+    assert "Recover is 42% done" in _hardware(raid_by_server=[rebuilding])[0]["detail"]
+    resync = dict(healthy, sync_action="resync", sync_percent=10.0)
+    assert [i["severity"] for i in _hardware(raid_by_server=[resync])] == ["info"]
+
+
+def test_raid6_missing_one_disk_still_has_redundancy():
+    md = {"array_name": "md0", "level": "raid6", "state": "clean", "raid_disks": 6,
+          "degraded": 1, "failed": 0, "sync_action": "idle", "sync_percent": None}
+    assert "less redundancy than designed" in _hardware(raid_by_server=[md])[0]["detail"]
+
+
+def test_offline_disk_and_ext4_errors():
+    disks = [{"device": "sda", "model": "WDC", "state": "running"},
+             {"device": "nvme0n1", "model": "", "state": "live"},
+             {"device": "sdb", "model": "ST2000", "state": "offline"}]
+    items = _hardware(disk_states_by_server=disks)
+    assert [i["title"] for i in items] == ["A disk sdb is offline"]
+
+    fs = [{"device": "dm-0", "name": "vg-root", "errors_count": 3, "last_error_at": datetime(2026, 9, 30, 8, 0)},
+          {"device": "dm-1", "name": "vg-home", "errors_count": 0, "last_error_at": None}]
+    items = _hardware(fs_errors_by_server=fs)
+    assert [i["severity"] for i in items] == ["warning"]
+    assert "3 errors on dm-0, most recently 2026-09-30 08:00" in items[0]["detail"]
+
+
+def test_ecc_errors_and_throttling():
+    assert _hardware(metrics={"ecc_corrected": 5, "ecc_corrected_delta": 0, "ecc_uncorrected": 0}) == []
+    items = _hardware(metrics={"ecc_corrected": 7, "ecc_corrected_delta": 2, "ecc_uncorrected": 0})
+    assert [i["severity"] for i in items] == ["warning"]
+    items = _hardware(metrics={"ecc_corrected": 7, "ecc_corrected_delta": 2, "ecc_uncorrected": 1})
+    assert [i["severity"] for i in items] == ["critical"]
+    items = _hardware(metrics={"cpu_throttle_delta": 12})
+    assert [i["severity"] for i in items] == ["info"]
+
+
+def test_temperatures_against_the_sensor_limit():
+    temps = [{"sensor_id": "hwmon1", "chip": "coretemp", "sensor": "Package id 0", "temp_c": 60, "limit_c": 84},
+             {"sensor_id": "hwmon2", "chip": "coretemp", "sensor": "Package id 1", "temp_c": 76, "limit_c": 84},
+             {"sensor_id": "hwmon0", "chip": "", "sensor": "", "temp_c": 121, "limit_c": 120},
+             {"sensor_id": "hwmon3", "chip": "acpitz", "sensor": "", "temp_c": 90, "limit_c": None}]
+    items = _hardware(temperatures_by_server=temps)
+    assert [(i["severity"], i["metric"]["sensor"]) for i in items] == [
+        ("critical", "hwmon0"), ("warning", "coretemp Package id 1")]
+
+
+def _disk(**overrides):
+    d = {"device": "sda", "protocol": "ata", "model": "WDC WD2003FZEX", "serial": "WD-1", "rotation_rpm": 7200,
+         "exit_status": 0, "health": "passed", "temperature_c": 40, "power_on_hours": 69986,
+         "reallocated": 0, "pending": 0, "offline_uncorrectable": 0, "reported_uncorrect": None,
+         "crc_errors": 0, "media_errors": None, "percentage_used": None, "available_spare": None,
+         "spare_threshold": None, "reallocated_before": 0, "pending_before": 0,
+         "media_errors_before": None, "crc_errors_before": 0}
+    d.update(overrides)
+    return d
+
+
+def test_healthy_disks_and_stale_smart_cache():
+    assert _hardware(disk_health_by_server=[_disk(), _disk(device="nvme0", protocol="nvme", rotation_rpm=0,
+                                                          percentage_used=9, available_spare=100,
+                                                          spare_threshold=5, media_errors=0)]) == []
+    items = _hardware(metrics={"smart_cache_age_seconds": 5 * 3600})
+    assert [(i["severity"], i["title"]) for i in items] == [("warning", "A disk health data is 5 h old")]
+
+
+def test_disk_with_pending_sectors_is_failing_even_when_smart_passes():
+    # KSRC2 sde as recorded: overall PASSED, but thousands of unreadable sectors
+    d = _disk(exit_status=192, reallocated=7691, pending=5677, offline_uncorrectable=5677,
+              reported_uncorrect=8076, power_on_hours=21404, model="ST2000DM001-1CH164", serial="W1")
+    items = _hardware(disk_health_by_server=[d])
+    assert len(items) == 1
+    item = items[0]
+    assert (item["severity"], item["title"]) == ("critical", "A disk sda is failing")
+    assert "5677 sectors cannot be read (pending)" in item["detail"]
+    assert "7691 sectors already reallocated" in item["detail"]
+    assert "self-test" in item["detail"]
+    assert "2.4 years powered on" in item["detail"]
+    assert "serial W1" in item["action"] and "do not add it back" in item["action"]
+
+
+def test_growth_wear_spare_and_temperature():
+    grew = _disk(reallocated=12, reallocated_before=4)
+    item = _hardware(disk_health_by_server=[grew])[0]
+    assert item["severity"] == "warning" and "8 new reallocated sectors in the last 7 days" in item["detail"]
+
+    crc = _disk(crc_errors=30, crc_errors_before=2)
+    assert "cable" in _hardware(disk_health_by_server=[crc])[0]["action"]
+
+    nvme = dict(protocol="nvme", rotation_rpm=0, media_errors=0, available_spare=100, spare_threshold=10)
+    assert _hardware(disk_health_by_server=[_disk(**nvme, percentage_used=85)])[0]["severity"] == "warning"
+    assert _hardware(disk_health_by_server=[_disk(**dict(nvme, available_spare=5))])[0]["severity"] == "critical"
+    # Flash runs warmer than spinning disks before it matters
+    assert _hardware(disk_health_by_server=[_disk(**nvme, temperature_c=60)]) == []
+    hot = _hardware(disk_health_by_server=[_disk(temperature_c=58)])[0]
+    assert (hot["severity"], hot["title"]) == ("warning", "A disk sda is running hot")
+
+
+def test_standby_and_unsupported_disks_are_quiet():
+    quiet = [_disk(health="standby", exit_status=2, temperature_c=None),
+             _disk(device="sdb", health="unsupported", exit_status=4, temperature_c=None, power_on_hours=None)]
+    assert _hardware(disk_health_by_server=quiet) == []

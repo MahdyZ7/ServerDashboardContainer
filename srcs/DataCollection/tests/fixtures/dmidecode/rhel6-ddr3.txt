@@ -1,0 +1,54 @@
+# dmidecode 2.12
+SMBIOS 2.7 present.
+
+Handle 0x002C, DMI type 16, 23 bytes
+Physical Memory Array
+	Location: System Board Or Motherboard
+	Use: System Memory
+	Error Correction Type: Single-bit ECC
+	Maximum Capacity: 768 GB
+	Error Information Handle: Not Provided
+	Number Of Devices: 2
+
+Handle 0x002E, DMI type 17, 84 bytes
+Memory Device
+	Array Handle: 0x002C
+	Error Information Handle: Not Provided
+	Total Width: 72 bits
+	Data Width: 64 bits
+	Size: 8192 MB
+	Form Factor: DIMM
+	Set: None
+	Locator: DIMM1
+	Bank Locator: NODE 1
+	Type: DDR3
+	Type Detail: Synchronous Registered (Buffered)
+	Speed: 1600 MHz
+	Manufacturer: Samsung
+	Serial Number: 1234ABCD
+	Part Number: M393A4K40CB2-CTD
+	Rank: 2
+	Configured Clock Speed: 1333 MHz
+	Minimum Voltage: 1.2 V
+
+Handle 0x002F, DMI type 17, 84 bytes
+Memory Device
+	Array Handle: 0x002C
+	Error Information Handle: Not Provided
+	Total Width: 72 bits
+	Data Width: 64 bits
+	Size: 8192 MB
+	Form Factor: DIMM
+	Set: None
+	Locator: DIMM2
+	Bank Locator: NODE 1
+	Type: DDR3
+	Type Detail: Synchronous Registered (Buffered)
+	Speed: 1600 MHz
+	Manufacturer: Samsung
+	Serial Number: 1234ABCD
+	Part Number: M393A4K40CB2-CTD
+	Rank: 2
+	Configured Clock Speed: 1333 MHz
+	Minimum Voltage: 1.2 V
+

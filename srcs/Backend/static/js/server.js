@@ -127,6 +127,19 @@
         document.getElementById('server-figures').innerHTML = figures.join('');
     }
 
+    // "Intel Xeon E5-2660 v2 at up to 3.0 GHz (x86-64-v2, AVX), DDR4-2666 ECC memory."
+    function hardwareSentence(hw) {
+        if (!hw || !hw.cpu_model) return '';
+        const ghz = hw.cpu_max_ghz || hw.cpu_base_ghz;
+        const isa = [hw.isa_name, hw.cpu_extensions.includes('avx512f') ? 'AVX-512'
+            : hw.cpu_extensions.includes('avx2') ? 'AVX2' : null].filter(Boolean).join(', ');
+        let text = `${escapeHtml(hw.cpu_model)}${ghz ? ` at ${hw.cpu_max_ghz ? 'up to ' : ''}${ghz.toFixed(1)} GHz` : ''}${isa ? ` (${escapeHtml(isa)})` : ''}`;
+        const ecc = { yes: ' ECC', no: ' non-ECC' }[hw.ecc] || '';
+        if (hw.mem_type) text += `, ${escapeHtml(hw.mem_type)}${hw.mem_speed_mts ? `-${hw.mem_speed_mts}` : ''}${ecc} memory`;
+        else if (ecc) text += `,${ecc} memory`;
+        return `<span title="${escapeHtml(hw.cpu_model_full || '')}">${text}.</span>`;
+    }
+
     // ── Lede and status ────────────────────────────────────────────────
     function renderHead(d) {
         const statusLabel = { online: 'Online', warning: 'Under load', offline: 'Not reporting' }[d.status];
@@ -144,6 +157,8 @@
             if (d.last_error) parts.push(`Reason: ${escapeHtml(d.last_error)}.`);
         }
         parts.push(`<strong>${c.free_cores}</strong> of ${c.virtual_cpus} cores and <strong>${c.ram_free_gb ?? '?'} GB</strong> of memory are free.`);
+        const hw = hardwareSentence(d.hardware);
+        if (hw) parts.push(hw);
         if (d.detail_collected) {
             const vnc = s.vnc.length
                 ? `${plural(s.vnc.length, 'VNC desktop')} open (${s.vnc_in_use} with a viewer connected)`

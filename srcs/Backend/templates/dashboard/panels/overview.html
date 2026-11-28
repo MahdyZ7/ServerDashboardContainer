@@ -13,13 +13,33 @@
         <section class="board-panel board-fleet" aria-labelledby="fleet-heading">
             <header class="board-panel-head">
                 <h3 id="fleet-heading">Fleet</h3>
-                <span class="board-note">Most free capacity first · <span class="best-star" aria-hidden="true">★</span> best place for a new job</span>
+                <span class="board-note">Most free capacity first (cores, memory, clock) · <span class="best-star" aria-hidden="true">★</span> best place for a new job</span>
             </header>
+            <form class="fleet-filters" id="fleet-filters" aria-label="Job requirements">
+                <span class="fleet-filters-label">Job needs</span>
+                <label>
+                    <span class="visually-hidden">Minimum instruction set</span>
+                    <select name="min_isa" title="Newest x86-64 level the job's binaries need (check the tool's release notes or run ld.so --help on a working server)">
+                        <option value="">Any instruction set</option>
+                        <option value="2">x86-64-v2 or newer</option>
+                        <option value="3">x86-64-v3 (AVX2) or newer</option>
+                        <option value="4">x86-64-v4 (AVX-512)</option>
+                    </select>
+                </label>
+                <label class="fleet-filter-check" title="Only servers whose memory is known to have ECC (virtual machines cannot tell)">
+                    <input type="checkbox" name="ecc" value="1"> ECC memory
+                </label>
+                <label class="fleet-filter-ram">
+                    <input type="number" name="min_free_ram_gb" min="0" step="1" inputmode="numeric" placeholder="0" aria-label="Minimum free memory in GB">
+                    <span>GB free</span>
+                </label>
+                <button type="reset" class="btn btn-secondary fleet-filters-clear" hidden>Clear</button>
+            </form>
             <div class="table-wrapper">
                 <table class="data-table fleet-table">
                     <thead>
                         <tr>
-                            <th scope="col">Server</th>
+                            <th scope="col" title="Under each name: CPU clock (max, else base), x86-64 level and ECC memory. Hover it for the CPU model and memory modules">Server</th>
                             <th scope="col" title="Bar: share of logical CPUs in use (5-minute load). Free cores of the total. Orange from 70%, red from 90%">CPU cores</th>
                             <th scope="col" title="Bar: share of memory in use. Free GB (available for new work) of the total. Orange from 70%, red from 90%">Memory</th>
                             <th scope="col" class="col-numeric" title="Local disk in use. Orange from 70%, red from 90%">Disk</th>

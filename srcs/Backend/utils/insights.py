@@ -30,6 +30,24 @@ DISK_UTIL_WARNING = 80
 NIC_ERRORS_WARNING = 10
 # Unreaped processes worth chasing (each holds a PID slot)
 ZOMBIE_INFO = 100
+# A boot this recent is worth mentioning: jobs running before it were lost
+RECENT_REBOOT_SECONDS = 24 * 3600
+# Server clock vs the collector's; builds, license checkouts and NFS need agreement
+CLOCK_SKEW_WARNING = 60
+# Degrees C below a sensor's own critical (or max) limit that count as running hot
+TEMP_MARGIN_C = 10
+# Disk states that mean the device is working (SCSI/SATA "running", NVMe "live")
+DISK_OK_STATES = {"running", "live"}
+# SMART cache (root disk-health job, hourly) older than this means the job stopped
+SMART_CACHE_STALE_SECONDS = 3 * 3600
+# SSD / NVMe rated endurance used, percent
+DISK_WEAR_WARNING = 80
+# Drive temperatures, degrees C: spinning disks age fast above ~55; flash tolerates more
+HDD_TEMP_WARNING, HDD_TEMP_CRITICAL = 55, 60
+SSD_TEMP_WARNING, SSD_TEMP_CRITICAL = 70, 80
+# Counters whose growth over the comparison window (7 days) is a warning
+SMART_GROWTH_COUNTERS = {"reallocated": "reallocated sectors", "pending": "unreadable sectors",
+                         "media_errors": "media errors", "crc_errors": "link (CRC) errors"}
 
 _SIZE_UNITS = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
 
@@ -77,6 +95,11 @@ def build_attention_items(
     network_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     services_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     collection_errors: Optional[Dict[str, str]] = None,
+    raid_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    disk_states_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    fs_errors_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    temperatures_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    disk_health_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Produce a ranked list of issues, each with a concrete next step.
@@ -85,7 +108,7 @@ def build_attention_items(
     disk_growth     server -> disk growth in percentage points per day (14-day trend)
     users_by_server server -> top_users rows
     thresholds      PERFORMANCE_THRESHOLDS from flask_config
-    *_by_server     latest per-mount / per-device / per-interface rows (optional);
+    *_by_server     latest per-mount / per-device / per-interface / hardware rows (optional);
                     with mounts, fill levels are judged per mount, not on the total
     """
     items: List[Dict[str, Any]] = []
@@ -120,6 +143,23 @@ def build_attention_items(
                 minutes_since_report=round(age))
             continue
 
+        uptime = s.get("uptime_seconds")
+        if uptime is not None and _num(uptime) < RECENT_REBOOT_SECONDS:
+            add("info", "reboot", name, f"{name} restarted {_num(uptime) / 3600:.1f} h ago",
+                f"Booted {s.get('last_boot') or 'recently'}; jobs and sessions from before then are gone.",
+                "If the restart was not planned, find out why: last -x reboot shutdown | head, then "
+                "journalctl -b -1 -e (RHEL 7+) or /var/log/messages (RHEL 6).",
+                uptime_seconds=_num(uptime))
+
+        skew = s.get("clock_skew_seconds")
+        if skew is not None and abs(_num(skew)) >= CLOCK_SKEW_WARNING:
+            add("warning", "time", name,
+                f"{name} clock is {abs(_num(skew)):.0f} s {'ahead' if _num(skew) > 0 else 'behind'}",
+                "Build tools, license checkouts and NFS file times assume clocks agree.",
+                "Check time sync: chronyc tracking (RHEL 7+) or ntpq -p (RHEL 6), and that "
+                "chronyd / ntpd is running and enabled.",
+                clock_skew_seconds=_num(skew))
+
         # Disk: current fill level, and a fill-date forecast from the 14-day trend.
         disk = _num(s.get("disk_percentage"))
         growth = disk_growth.get(name, 0.0) or 0.0
@@ -133,9 +173,16 @@ def build_attention_items(
             mount_alerts = 0
             for m in mounts:
                 if (m.get("fstype") or "") in REMOTE_FSTYPES:
-                    entry = shared_mounts.setdefault(m.get("source") or m["mount_point"], dict(m, servers=[]))
+                    key = m.get("source") or m["mount_point"]
+                    entry = shared_mounts.setdefault(key, dict(m, servers=[], hung_on=[]))
+                    # Fill levels come from any server that could read the export
+                    if entry.get("use_percent") is None and m.get("use_percent") is not None:
+                        entry.update(m)
                     entry["servers"].append(name)
+                    if m.get("state") == "unresponsive":
+                        entry["hung_on"].append(name)
                     continue
+                mount_alerts += _mount_state_items(add, name, m)
                 mount_alerts += _mount_items(add, name, m, users, thresholds)
             if days_to_full is not None and not mount_alerts:
                 soon = days_to_full <= FORECAST_HORIZON_DAYS
@@ -221,6 +268,13 @@ def build_attention_items(
                     "Check the cable, switch port and NIC (ethtool -S) for faults.",
                     interface=nic["interface"], errors=errors)
 
+        _hardware_items(add, name, s,
+                        (raid_by_server or {}).get(name, []),
+                        (disk_states_by_server or {}).get(name, []),
+                        (fs_errors_by_server or {}).get(name, []),
+                        (temperatures_by_server or {}).get(name, []))
+        _disk_health_items(add, name, s, (disk_health_by_server or {}).get(name, []))
+
         # Memory pressure
         ram = _num(s.get("ram_percentage"))
         if ram >= thresholds["memory_warning"]:
@@ -254,6 +308,19 @@ def build_attention_items(
     # Each network export once, listing the servers that mount it
     for entry in shared_mounts.values():
         servers_list = sorted(set(entry["servers"]))
+        hung = sorted(set(entry["hung_on"]))
+        if hung:
+            everywhere = hung == servers_list
+            source = entry.get("source") or entry["mount_point"]
+            add("critical" if everywhere else "warning", "disk", hung[0],
+                f"Shared {entry['mount_point']} is not responding",
+                f"No answer from {source} within 5 s on {', '.join(hung)}"
+                + ("." if everywhere else f"; still reachable from {', '.join(s for s in servers_list if s not in hung)}.")
+                + " Anything touching the path hangs.",
+                "Check the NFS server and the network path to it."
+                if everywhere else
+                f"Check the network and NFS client on {', '.join(hung)} (dmesg | grep -i nfs; nfsstat -rc).",
+                mount_point=entry["mount_point"], hung_on=hung)
         _mount_items(add, servers_list[0], entry, [], thresholds,
                      shared_on=servers_list)
 
@@ -293,6 +360,201 @@ def _mount_items(add, server: str, m: Dict[str, Any], users: List[Dict[str, Any]
     return added
 
 
+def _mount_state_items(add, server: str, m: Dict[str, Any]) -> int:
+    """Items for a local filesystem that hangs or has gone read-only; returns how many."""
+    mount = m["mount_point"]
+    if m.get("state") == "unresponsive":
+        add("critical", "disk", server, f"{server} {mount} is not responding",
+            f"{m.get('source') or mount} did not answer within 5 s; anything touching it hangs.",
+            "Check the kernel log (dmesg | tail -50) for disk or controller errors.",
+            mount_point=mount, state="unresponsive")
+        return 1
+    # A block-device filesystem that turned read-only usually hit I/O or metadata errors
+    if m.get("read_only") and m.get("state") == "mounted" and (m.get("source") or "").startswith("/dev/"):
+        add("warning", "disk", server, f"{server} {mount} is read-only",
+            f"{m['source']} is mounted read-only, so writes fail. XFS and ext4 switch to "
+            "read-only after disk or metadata errors.",
+            "Check dmesg for filesystem errors; if it was not intended, repair "
+            "(xfs_repair / e2fsck on the unmounted device) and remount.",
+            mount_point=mount, read_only=True)
+        return 1
+    return 0
+
+
+def _hardware_items(add, server: str, s: Dict[str, Any], raids: List[Dict[str, Any]],
+                    disks: List[Dict[str, Any]], fs_errors: List[Dict[str, Any]],
+                    temps: List[Dict[str, Any]]) -> None:
+    """Software RAID, disk, filesystem-error, memory-error and temperature items."""
+    for md in raids:
+        array = md["array_name"]
+        missing = int(_num(md.get("degraded")))
+        failed = int(_num(md.get("failed")))
+        disks_total = int(_num(md.get("raid_disks")))
+        action = md.get("sync_action") or "idle"
+        progress = (f" {action.capitalize()} is {_num(md['sync_percent']):.0f}% done."
+                    if action != "idle" and md.get("sync_percent") is not None else "")
+        if missing or failed or md.get("state") in ("inactive", "broken", "readonly"):
+            if missing:
+                what = f"is running on {disks_total - missing} of {disks_total} disks"
+            elif failed:
+                what = f"has {failed} failed disk{'s' if failed > 1 else ''}"
+            else:
+                what = f"is {md.get('state')}"
+            spares = {"raid1": disks_total - 1, "raid4": 1, "raid5": 1, "raid6": 2, "raid10": 1}.get(md.get("level"))
+            if not (missing or failed):
+                risk = "."
+            elif spares is not None and missing + failed >= spares:
+                risk = "; one more disk failure loses its data."
+            else:
+                risk = "; it has less redundancy than designed."
+            add("critical", "hardware", server, f"{server} RAID {array} is degraded",
+                f"{array} ({md.get('level')}) {what}{risk}{progress}",
+                "Check cat /proc/mdstat and mdadm --detail /dev/" + array + "; test the missing disk "
+                "(smartctl -a) and replace it, then add the new one with mdadm --add (for Intel RST "
+                "arrays, add it to the container).",
+                array=array, degraded=missing, failed=failed)
+        elif action in ("resync", "recover", "reshape"):
+            add("info", "hardware", server, f"{server} RAID {array} is rebuilding",
+                f"{array} ({md.get('level')}) is running a {action}.{progress} Disk I/O is slower until it ends.",
+                "No action needed unless it stalls; watch cat /proc/mdstat.",
+                array=array, sync_action=action)
+
+    for d in disks:
+        state = d.get("state")
+        if state and state not in DISK_OK_STATES:
+            add("critical", "hardware", server, f"{server} disk {d['device']} is {state}",
+                f"The kernel marked {d['device']} ({d.get('model') or 'unknown model'}) {state}; "
+                "I/O to it fails.",
+                "Check dmesg for the reset/timeout messages and the disk's SMART status; "
+                "replace the disk or reseat its cable.",
+                device=d["device"], state=state)
+
+    for fs in fs_errors:
+        count = int(_num(fs.get("errors_count")))
+        if count:
+            last = fs.get("last_error_at")
+            add("warning", "hardware", server, f"{server} filesystem {fs.get('name') or fs['device']} has recorded errors",
+                f"ext4 has logged {count} error{'s' if count > 1 else ''} on {fs['device']}"
+                + (f", most recently {last:%Y-%m-%d %H:%M}." if isinstance(last, datetime) else "."),
+                "Check dmesg for EXT4-fs errors and run e2fsck on the unmounted filesystem at the next "
+                "maintenance window.",
+                device=fs["device"], errors_count=count)
+
+    uncorrected = _num(s.get("ecc_uncorrected"))
+    corrected_new = _num(s.get("ecc_corrected_delta"))
+    if uncorrected > 0:
+        add("critical", "hardware", server, f"{server} has uncorrectable memory errors",
+            f"{uncorrected:.0f} uncorrectable ECC error{'s' if uncorrected > 1 else ''} since boot; "
+            "processes may have crashed or computed wrong results.",
+            "Find the failing DIMM (edac-util -v or the BMC event log) and replace it.",
+            ecc_uncorrected=uncorrected)
+    elif corrected_new > 0:
+        add("warning", "hardware", server, f"{server} memory is reporting corrected errors",
+            f"{corrected_new:.0f} new corrected ECC error{'s' if corrected_new > 1 else ''} since the "
+            f"previous run ({_num(s.get('ecc_corrected')):.0f} since boot). A DIMM that keeps "
+            "correcting errors often fails later.",
+            "Identify the DIMM (edac-util -v or the BMC event log) and plan a replacement.",
+            ecc_corrected_delta=corrected_new)
+
+    throttled = _num(s.get("cpu_throttle_delta"))
+    if throttled > 0:
+        add("info", "hardware", server, f"{server} CPUs are being thermally throttled",
+            f"{throttled:.0f} throttle events since the previous run (counted per logical CPU); "
+            "jobs run slower while it lasts.",
+            "Check fans, airflow and dust; compare with the temperatures in Server Details.",
+            cpu_throttle_delta=throttled)
+
+    for t in temps:
+        temp, limit = t.get("temp_c"), t.get("limit_c")
+        if temp is None or not limit:
+            continue
+        temp, limit = _num(temp), _num(limit)
+        if temp >= limit - TEMP_MARGIN_C:
+            label = " ".join(x for x in (t.get("chip"), t.get("sensor")) if x) or t["sensor_id"]
+            add("critical" if temp >= limit else "warning", "hardware", server,
+                f"{server} {label} is at {temp:.0f} °C",
+                f"Limit {limit:.0f} °C; hardware throttles or shuts down near it.",
+                "Check fans, airflow and the room temperature.",
+                sensor=label, temp_c=temp, limit_c=limit)
+
+
+def _smart_findings(d: Dict[str, Any]) -> List[tuple]:
+    """(severity, headline, detail, action) for each problem on one disk, worst first."""
+    found = []
+    replace = ("Back up its data and replace the disk" + (f" (serial {d['serial']})" if d.get("serial") else "")
+               + "; if it belongs to a RAID array, do not add it back.")
+    status = int(_num(d.get("exit_status")))
+    if d.get("health") == "failed" or status & 8:
+        found.append(("critical", "is failing", "SMART reports the disk as failing", replace))
+    if status & 16:
+        found.append(("critical", "is failing", "a pre-failure attribute has reached its threshold", replace))
+    for key, text in (("pending", "sectors cannot be read (pending)"),
+                      ("offline_uncorrectable", "sectors are uncorrectable"),
+                      ("media_errors", "media errors")):
+        n = _num(d.get(key))
+        if n > 0:
+            found.append(("critical", "is failing", f"{n:.0f} {text}", replace))
+    spare, threshold = d.get("available_spare"), d.get("spare_threshold")
+    if spare is not None and threshold and _num(spare) < _num(threshold):
+        found.append(("critical", "is out of spare blocks",
+                      f"spare blocks at {_num(spare):.0f}% (threshold {_num(threshold):.0f}%)", replace))
+
+    for key, text in SMART_GROWTH_COUNTERS.items():
+        before, now = d.get(f"{key}_before"), d.get(key)
+        if before is not None and now is not None and _num(now) > _num(before):
+            action = ("Reseat or replace the SATA/SAS cable and check the port."
+                      if key == "crc_errors" else "Plan a replacement; check it again in a few days.")
+            found.append(("warning", "is degrading", f"{_num(now) - _num(before):.0f} new {text} in the last 7 days",
+                          action))
+    for key, text in (("reallocated", "sectors already reallocated"),
+                      ("reported_uncorrect", "errors the disk could not correct")):
+        n = _num(d.get(key))
+        if n > 0:
+            found.append(("warning", "shows wear", f"{n:.0f} {text}",
+                          "Plan a replacement and keep a current backup of its data."))
+    if status & 128:
+        found.append(("warning", "failed a self-test", "its self-test log records a failure",
+                      "Run smartctl -a on it to see the failed test and plan a replacement."))
+
+    used = d.get("percentage_used")
+    if used is not None and _num(used) >= DISK_WEAR_WARNING:
+        found.append(("critical" if _num(used) >= 100 else "warning", "is worn out" if _num(used) >= 100 else "is wearing out",
+                      f"{_num(used):.0f}% of its rated write endurance used",
+                      "Plan a replacement; move write-heavy scratch data off it."))
+    temp = d.get("temperature_c")
+    if temp is not None:
+        flash = d.get("protocol") == "nvme" or d.get("rotation_rpm") == 0
+        warn, crit = (SSD_TEMP_WARNING, SSD_TEMP_CRITICAL) if flash else (HDD_TEMP_WARNING, HDD_TEMP_CRITICAL)
+        if _num(temp) >= warn:
+            found.append(("critical" if _num(temp) >= crit else "warning", "is running hot",
+                          f"temperature {_num(temp):.0f} °C (limit {warn} °C)",
+                          "Check the case fans and airflow around the drive bays."))
+    found.sort(key=lambda f: SEVERITY_ORDER[f[0]])
+    return found
+
+
+def _disk_health_items(add, server: str, s: Dict[str, Any], disks: List[Dict[str, Any]]) -> None:
+    """One item per disk with SMART problems, and one if the SMART cache went stale."""
+    age = s.get("smart_cache_age_seconds")
+    if age is not None and _num(age) > SMART_CACHE_STALE_SECONDS:
+        add("warning", "hardware", server, f"{server} disk health data is {_num(age) / 3600:.0f} h old",
+            "The hourly disk-health job has stopped updating, so SMART problems would go unnoticed.",
+            "Check /etc/cron.d/disk-health and run /usr/local/sbin/disk-health by hand as root.",
+            smart_cache_age_seconds=_num(age))
+    for d in disks:
+        findings = _smart_findings(d)
+        if not findings:
+            continue
+        severity, headline, _, action = findings[0]
+        hours = d.get("power_on_hours")
+        about = ", ".join(x for x in (
+            d.get("model"),
+            f"{_num(hours) / 8766:.1f} years powered on" if hours is not None else None) if x)
+        add(severity, "hardware", server, f"{server} disk {d['device']} {headline}",
+            (f"{about}: " if about else "") + "; ".join(f[2] for f in findings) + ".",
+            action, device=d["device"], serial=d.get("serial"), problems=[f[2] for f in findings])
+
+
 def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:
     if shared:
         return "Ask the storage administrator to extend the export, or archive old project data."
@@ -307,15 +569,103 @@ def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:
     return f"Find the largest directories (du -xh {mount} --max-depth=2 | sort -h) and archive or clean up."
 
 
-def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+ISA_NAMES = {1: "x86-64", 2: "x86-64-v2", 3: "x86-64-v3", 4: "x86-64-v4"}
+# Share of the placement score from the CPU clock (per-core speed); cores and RAM split the rest
+CLOCK_WEIGHT = 0.2
+
+
+def short_cpu_model(model: Optional[str]) -> Optional[str]:
+    """'Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz' -> 'Intel Xeon E5-2660 v2'."""
+    if not model:
+        return None
+    m = re.sub(r"\((R|TM|tm|r)\)", "", model)
+    m = re.sub(r"\s*@.*$|\b(CPU|Processor)\b|\b\d+-Core\b", "", m)
+    return re.sub(r"\s+", " ", m).strip() or model
+
+
+def memory_ecc(s: Dict[str, Any]) -> Optional[str]:
+    """'yes', 'no' or None (unknown). A registered EDAC memory controller or an ECC
+    memory array in the firmware tables means yes; an array without error correction
+    means no. A VM cannot tell: its memory is the host's."""
+    if s.get("virtual_machine"):
+        return None
+    if s.get("edac_loaded"):
+        return "yes"
+    ecc = (s.get("mem_ecc") or "").lower()
+    if "ecc" in ecc or ecc == "crc":
+        return "yes"
+    return "no" if ecc == "none" else None
+
+
+def _ghz(mhz: Any) -> Optional[float]:
+    return round(float(mhz) / 1000, 2) if mhz else None
+
+
+def hardware_profile(s: Dict[str, Any]) -> Dict[str, Any]:
+    """CPU, memory and software facts from server_inventory, ready to display."""
+    isa = int(s["isa_level"]) if s.get("isa_level") else None
+    l3 = s.get("l3_cache_kb")
+    return {
+        "cpu_model": short_cpu_model(s.get("cpu_model")),
+        "cpu_model_full": s.get("cpu_model"),
+        "cpu_vendor": s.get("cpu_vendor"),
+        "cpu_base_ghz": _ghz(s.get("cpu_base_mhz")),
+        "cpu_max_ghz": _ghz(s.get("cpu_max_mhz")),
+        "l3_cache_mb": round(l3 / 1024, 1) if l3 else None,
+        "isa_level": isa,
+        "isa_name": ISA_NAMES.get(isa),
+        "cpu_extensions": [e for e in (s.get("cpu_extensions") or "").split(",") if e],
+        "virtual_machine": s.get("virtual_machine"),
+        "physical_cpus": s.get("physical_cpus"),
+        "mem_type": s.get("mem_type"),
+        "mem_speed_mts": s.get("mem_speed_mts"),
+        "mem_rated_mts": s.get("mem_rated_mts"),
+        "dimms_populated": s.get("dimms_populated"),
+        "dimm_slots": s.get("dimm_slots"),
+        "ecc": memory_ecc(s),
+        "kernel_release": s.get("kernel_release"),
+        "glibc_version": s.get("glibc_version"),
+        "nofile_soft": s.get("nofile_soft"),
+        "nofile_hard": s.get("nofile_hard"),
+        "nproc_soft": s.get("nproc_soft"),
+    }
+
+
+def _unmet(hw: Dict[str, Any], free_ram: Optional[float], req: Dict[str, Any]) -> List[str]:
+    """Why a server does not meet the job's requirements (empty = it does)."""
+    unmet = []
+    need_isa = req.get("min_isa_level")
+    if need_isa:
+        if hw["isa_level"] is None:
+            unmet.append("instruction set unknown")
+        elif hw["isa_level"] < need_isa:
+            unmet.append(f"{hw['isa_name']}, needs {ISA_NAMES[need_isa]}")
+    if req.get("ecc") and hw["ecc"] != "yes":
+        unmet.append("no ECC memory" if hw["ecc"] == "no" else "ECC unknown")
+    need_ram = req.get("min_free_ram_gb")
+    if need_ram and (free_ram is None or free_ram < need_ram):
+        unmet.append(f"{free_ram or 0:.0f} GB free, needs {need_ram:g} GB")
+    return unmet
+
+
+def rank_placement(servers: List[Dict[str, Any]], now: datetime,
+                   requirements: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
     Rank servers by spare capacity for a new job.
 
     Free cores use the 5-minute load average rather than cpu_usage_percent,
     which is a short instantaneous sample and too noisy for placement. The score
-    (0-100) weighs free cores and free RAM equally, relative to the server
-    with the most of each.
+    (0-100) weighs free cores and free RAM equally, relative to the server with
+    the most of each, plus CLOCK_WEIGHT for the CPU clock relative to the fastest:
+    EDA steps such as synthesis, timing and simulation are largely single-threaded.
+    The base clock is used because every server reports it the same way (turbo
+    clocks are missing with older cpufreq drivers); a server without it gets the average.
+
+    requirements (all optional): min_isa_level (1-4), ecc (True = ECC memory
+    required), min_free_ram_gb. Servers that miss one are listed after those that
+    meet them, with the reasons in `unmet`, and never get a score or a star.
     """
+    req = requirements or {}
     ranked = []
     for s in servers:
         age = minutes_since(s.get("timestamp"), now)
@@ -326,10 +676,14 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[st
         free_cores = max(0.0, vcpus - load)
         free_ram = max(0.0, ram_total - ram_used) if ram_total is not None and ram_used is not None else None
         available = age is not None and age <= STALE_AFTER_MINUTES and _num(s.get("disk_percentage")) < 98
+        hw = hardware_profile(s)
+        unmet = _unmet(hw, free_ram, req)
 
         ranked.append({
             "server_name": s["server_name"],
             "available": available,
+            "eligible": available and not unmet,
+            "unmet": unmet,
             "score": 0,
             "free_cores": round(free_cores, 1),
             "virtual_cpus": int(vcpus),
@@ -338,17 +692,25 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime) -> List[Dict[st
             "ram_total_gb": round(ram_total, 1) if ram_total is not None else None,
             "sessions": int(_num(s.get("logged_users"))),
             "disk_percentage": int(_num(s.get("disk_percentage"))),
+            "clock_ghz": hw["cpu_base_ghz"] or hw["cpu_max_ghz"],
+            "hardware": hw,
         })
 
-    # Score absolute headroom against the roomiest available server, so a large
+    # Score absolute headroom against the roomiest eligible server, so a large
     # host with lots of spare capacity outranks a small idle one.
-    candidates = [r for r in ranked if r["available"]]
+    candidates = [r for r in ranked if r["eligible"]]
     max_cores = max((r["free_cores"] for r in candidates), default=0) or 1
     max_ram = max((r["free_ram_gb"] or 0 for r in candidates), default=0) or 1
+    clocks = [r["clock_ghz"] for r in candidates if r["clock_ghz"]]
+    clock_weight = CLOCK_WEIGHT if clocks else 0.0
+    max_clock = max(clocks, default=1)
+    mean_clock = sum(clocks) / len(clocks) if clocks else 0
+    share = (1 - clock_weight) / 2
     for r in candidates:
-        r["score"] = round(100 * (0.5 * r["free_cores"] / max_cores + 0.5 * (r["free_ram_gb"] or 0) / max_ram))
+        r["score"] = round(100 * (share * r["free_cores"] / max_cores + share * (r["free_ram_gb"] or 0) / max_ram
+                                  + clock_weight * (r["clock_ghz"] or mean_clock) / max_clock))
 
-    ranked.sort(key=lambda r: (not r["available"], -r["score"]))
+    ranked.sort(key=lambda r: (not r["eligible"], not r["available"], -r["score"]))
 
     if candidates:
         max(candidates, key=lambda r: r["free_cores"])["best_for"] = "cpu"
