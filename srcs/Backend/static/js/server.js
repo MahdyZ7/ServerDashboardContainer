@@ -118,6 +118,19 @@
             figures.push(figure(escapeHtml(m.name), s.value, s.note(m), null, s.tone));
         });
 
+        // One figure per GPU CUDA jobs can use right now: free GPU memory, how busy, who is on it
+        const live = (d.gpus || []).filter(g => g.summary?.cuda && g.smi_state === 'ok' && g.memory_total_mb);
+        live.forEach((g, i) => {
+            const usedPct = g.memory_used_mb / g.memory_total_mb * 100;
+            const users = [...new Set((g.processes || []).map(p => p.username).filter(Boolean))];
+            const busy = g.util_percent != null ? `${g.util_percent}% busy` : null;
+            const note = [escapeHtml(g.summary.short_name), busy,
+                users.length ? `used by ${escapeHtml(users.slice(0, 3).join(', '))}${users.length > 3 ? ` +${users.length - 3}` : ''}` : 'no jobs'].filter(Boolean).join(' · ');
+            figures.push(figure(live.length > 1 ? `GPU ${i + 1} memory free` : 'GPU memory free',
+                `${((g.memory_total_mb - g.memory_used_mb) / 1024).toFixed(1)}<small> of ${Math.round(g.memory_total_mb / 1024)} GB</small>`,
+                note, usedPct, usedPct >= 90 ? 'is-warn' : ''));
+        });
+
         const s = d.sessions;
         figures.push(figure('Sessions',
             `${s.vnc.length}<small> VNC</small> · ${s.ssh.filter(x => x.terminal).length}<small> SSH</small>`,
@@ -137,7 +150,27 @@
         const ecc = { yes: ' ECC', no: ' non-ECC' }[hw.ecc] || '';
         if (hw.mem_type) text += `, ${escapeHtml(hw.mem_type)}${hw.mem_speed_mts ? `-${hw.mem_speed_mts}` : ''}${ecc} memory`;
         else if (ecc) text += `,${ecc} memory`;
-        return `<span title="${escapeHtml(hw.cpu_model_full || '')}">${text}.</span>`;
+        return `<span title="${escapeHtml(hw.cpu_model_full || '')}">${text}.</span>${gpuSentence(hw)}`;
+    }
+
+    // " GPU: NVIDIA RTX A4000, 16 GB, CUDA 12.4." Graphics-only cards are not mentioned;
+    // an NVIDIA card CUDA cannot use is, since GPU users would otherwise expect it to work.
+    function gpuSentence(hw) {
+        const gpus = hw.gpus || [];
+        const cuda = gpus.filter(g => g.cuda);
+        if (cuda.length) {
+            const names = [...new Set(cuda.map(g => g.name))];
+            const g = cuda[0];
+            const facts = [g.memory_total_gb ? `${g.memory_total_gb} GB` : null, g.cuda_version ? `CUDA ${g.cuda_version}` : null].filter(Boolean);
+            const lost = gpus.filter(x => x.status === 'not_responding').length;
+            return ` ${cuda.length > 1 ? `${cuda.length} GPUs` : 'GPU'}: ${escapeHtml(names.join(', '))}${facts.length ? `, ${escapeHtml(facts.join(', '))}` : ''}.`
+                + (lost ? ` <span class="lede-warn">${lost === 1 ? 'One more GPU is' : `${lost} more GPUs are`} not responding.</span>` : '');
+        }
+        const broken = gpus.find(g => g.status === 'not_responding');
+        if (broken) return ` <span class="lede-warn">Its GPU (${escapeHtml(broken.name)}) is not responding, so CUDA jobs cannot run here.</span>`;
+        const nvidia = gpus.find(g => g.vendor === 'NVIDIA');
+        if (nvidia) return ` <span class="lede-warn">Its NVIDIA GPU has no working driver, so CUDA jobs cannot run here.</span>`;
+        return '';
     }
 
     // ── Lede and status ────────────────────────────────────────────────

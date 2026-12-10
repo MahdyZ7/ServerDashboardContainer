@@ -10,7 +10,8 @@ from typing import Dict, List, Optional
 FORMAT_VERSION = "3"       # TopUsers.sh: format 3 appends the per-user cgroup columns
 TOP_USERS_FORMATS = ("2", "3")
 HOST_FORMAT_VERSION = "3"  # mini_monitering.sh: fs= gained state and read_only, run metadata keys
-# New record types and keys are additive (an older parser ignores them), so they keep format 3
+# New record types and keys are additive (an older parser ignores them), so they keep format 3;
+# columns appended to an existing record are listed in OPTIONAL_TRAILING
 
 # Sentinel for a disk scan that did not run or did not finish: keep the stored value
 DISK_NOT_COLLECTED = object()
@@ -80,6 +81,9 @@ INVENTORY_TYPES = {
     "mem_ecc_dimms": _bool,
     "dimms_populated": _int,
     "dimm_slots": _int,
+    # NVIDIA kernel module version and the newest CUDA it supports (empty without the driver)
+    "gpu_driver_version": _str,
+    "gpu_cuda_version": _str,
 }
 INVENTORY_KEYS = tuple(INVENTORY_TYPES)
 
@@ -132,6 +136,24 @@ SERVER_METRIC_TYPES = {
     "smart_cache_format": _str,
     "smart_cache_written_at": _int,
     "smart_cache_age_seconds": _int,
+    # /proc/vmstat counters since boot; oom_kills is empty before kernel 4.13
+    "oom_kills": _int,
+    "swap_in_pages": _int,
+    "swap_out_pages": _int,
+    "major_faults": _int,
+    # Most recent OOM kill in the kernel log: epoch, program, owner (empty if unknown)
+    "oom_last_at": _int,
+    "oom_last_process": _str,
+    "oom_last_user": _str,
+    "file_handles_used": _int,
+    "file_handles_max": _int,
+    # Newer kernel installed than running, or glibc / systemd updated since boot
+    "reboot_required": _bool,
+    "reboot_reason": _str,
+    # chrony, ntp or none; offset = this clock minus the reference, ms (+ = ahead)
+    "time_sync": _str,
+    "time_synced": _bool,
+    "time_offset_ms": _float,
 }
 
 # Repeated records in the key=value output: key -> (result list name, TSV columns).
@@ -143,8 +165,13 @@ RECORD_TYPES = {
                            "avail_bytes", "inodes_total", "inodes_used", "state", "read_only", "media"]),
     "blk": ("block_devices", ["device", "name", "reads", "sectors_read", "ms_reading", "writes",
                               "sectors_written", "ms_writing", "ms_doing_io"]),
+    # Link state after the counters: operstate, speed_mbps (empty when down), duplex,
+    # carrier_changes (since boot; not on RHEL 6), the bond/team it belongs to, and a
+    # bond member's MII status and link failure count
     "net": ("network", ["interface", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
-                        "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"]),
+                        "rx_errors", "tx_errors", "rx_dropped", "tx_dropped",
+                        "operstate", "speed_mbps", "duplex", "carrier_changes", "master",
+                        "mii_status", "link_failures"]),
     # monitored: 1 = requested service, 0 = some other failed systemd unit
     "svc": ("services", ["service", "state", "monitored"]),
     # kind ssh: session = tty or "notty", idle_seconds since terminal input;
@@ -169,13 +196,29 @@ RECORD_TYPES = {
                               "reallocated", "pending", "offline_uncorrectable", "reported_uncorrect",
                               "crc_errors", "media_errors", "percentage_used", "available_spare",
                               "spare_threshold", "data_written_bytes"]),
+    # NFS client counters per mount (shared superblocks once); per operation: ops,
+    # transmissions (ops + retransmits), major timeouts, bytes, cumulative rtt / execute ms
+    "nfs": ("nfs_mounts", ["mount_point", "source",
+                           "read_ops", "read_trans", "read_timeouts", "read_bytes", "read_rtt_ms", "read_exec_ms",
+                           "write_ops", "write_trans", "write_timeouts", "write_bytes", "write_rtt_ms", "write_exec_ms",
+                           "getattr_ops", "getattr_trans", "getattr_timeouts", "getattr_rtt_ms", "getattr_exec_ms"]),
+    # Display / compute device (PCI class 03xx). driver: kernel driver bound to it, empty =
+    # none. Figures from nvidia-smi (nvidia driver only); smi_state ok, error or missing
+    "gpu": ("gpus", ["slot", "vendor_id", "device_id", "name", "driver", "memory_total_mb",
+                     "memory_used_mb", "util_percent", "mem_util_percent", "temperature_c", "power_w",
+                     "power_limit_w", "fan_percent", "pstate", "compute_mode", "ecc_uncorrected",
+                     "compute_cap", "smi_state"]),
+    # Compute process on a GPU (nvidia-smi --query-compute-apps); slot matches gpu=
+    "gpuproc": ("gpu_processes", ["slot", "pid", "username", "used_memory_mb", "process"]),
 }
 # Columns besides the first that hold text rather than numbers
 TEXT_COLUMNS = {"media", "fstype", "source", "name", "state", "username", "session", "remote_host", "mount_point",
-                "level", "sync_action", "model", "chip", "sensor", "protocol", "serial", "health"}
-FLOAT_COLUMNS = {"sync_percent"}
+                "level", "sync_action", "model", "chip", "sensor", "protocol", "serial", "health",
+                "operstate", "duplex", "master", "mii_status", "vendor_id", "device_id", "driver",
+                "pstate", "compute_mode", "compute_cap", "smi_state", "process"}
+FLOAT_COLUMNS = {"sync_percent", "power_w", "power_limit_w"}
 # Trailing columns a record from an older script may lack (read as empty)
-OPTIONAL_TRAILING = {"fs": 1}
+OPTIONAL_TRAILING = {"fs": 1, "net": 7}
 
 
 def parse_monitoring_data(data: str) -> Dict:
@@ -237,6 +280,11 @@ def _parse_record(key: str, value: str, columns: List[str]) -> Dict:
         record["temp_c"] = record["temp_mc"] / 1000 if record["temp_mc"] is not None else None
         # Drivers report 0 when they know no limit
         record["limit_c"] = record["limit_mc"] / 1000 if record["limit_mc"] else None
+    elif key in ("net", "gpu", "gpuproc"):
+        for column in ("operstate", "duplex", "master", "mii_status", "name", "driver", "pstate",
+                       "compute_mode", "compute_cap", "smi_state", "username", "process"):
+            if column in record and column != columns[0]:
+                record[column] = record[column] or None
     elif key == "fserr":
         for edge in ("first", "last"):
             epoch = record.pop(f"{edge}_error_epoch")

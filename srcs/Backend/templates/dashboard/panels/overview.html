@@ -29,6 +29,9 @@
                 <label class="fleet-filter-check" title="Only servers whose memory is known to have ECC (virtual machines cannot tell)">
                     <input type="checkbox" name="ecc" value="1"> ECC memory
                 </label>
+                <label class="fleet-filter-check" title="Only servers with an NVIDIA GPU that CUDA can use (driver installed); graphics-only cards do not count">
+                    <input type="checkbox" name="gpu" value="1"> CUDA GPU
+                </label>
                 <label class="fleet-filter-ram">
                     <input type="number" name="min_free_ram_gb" min="0" step="1" inputmode="numeric" placeholder="0" aria-label="Minimum free memory in GB">
                     <span>GB free</span>

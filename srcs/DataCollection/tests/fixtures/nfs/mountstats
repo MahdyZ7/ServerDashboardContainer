@@ -1,0 +1,24 @@
+device rootfs mounted on / with fstype rootfs
+device nfsd mounted on /proc/fs/nfsd with fstype nfsd
+device nas:/lab mounted on /lab\040share with fstype nfs4 statvers=1.1
+	opts:	rw,vers=4.0,rsize=1048576,wsize=1048576,hard,proto=tcp
+	age:	1000
+	per-op statistics
+	        NULL: 0 0 0 0 0 0 0 0 0
+	        READ: 1000 1005 1 180000 4096000 50 2000 2500 0
+	       WRITE: 200 200 0 819200 32000 10 400 500 0
+	     GETATTR: 3000 3000 0 500000 600000 5 900 1200 0
+
+device nas:/lab/sub mounted on /mnt/sub with fstype nfs4 statvers=1.1
+	age:	1000
+	per-op statistics
+	        READ: 1000 1005 1 180000 4096000 50 2000 2500 0
+	       WRITE: 200 200 0 819200 32000 10 400 500 0
+	     GETATTR: 3000 3000 0 500000 600000 5 900 1200 0
+
+device old:/home mounted on /home with fstype nfs statvers=1.0
+	age:	50
+	per-op statistics
+	        READ: 7 7 0 900 2800 0 14 15
+	       WRITE: 0 0 0 0 0 0 0 0
+	     GETATTR: 9 9 0 1000 1100 0 3 4

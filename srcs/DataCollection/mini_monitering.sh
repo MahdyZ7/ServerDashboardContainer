@@ -11,8 +11,9 @@
 #                      mounted, unresponsive (stat timed out) or missing
 #   --known-boot-id ID leave out the inventory keys (architecture, operating_system,
 #                      physical_cpus, CPU model/clocks/ISA level, kernel, glibc, limits,
-#                      memory modules) when the server is still on boot ID: they only
-#                      change across a reboot or an OS upgrade, so the collector keeps
+#                      memory modules, NVIDIA driver and CUDA version) when the server
+#                      is still on boot ID: they only change across a reboot or an OS
+#                      upgrade (or a driver update, caught by the daily run), so the collector keeps
 #                      them in server_inventory and refreshes them daily. Without this
 #                      option they are always printed, followed by inventory=1.
 # Diagnostics go to stderr; stdout carries only the report.
@@ -121,6 +122,14 @@ if $INVENTORY || ! $kv; then
 		HWINFO_LINES=$(grep -E '^(mem_type|mem_speed_mts|mem_rated_mts|mem_ecc|mem_ecc_dimms|dimms_populated|dimm_slots)=' \
 			"$HWINFO_CACHE" | tr -d '\r')
 	fi
+
+	# NVIDIA driver and the newest CUDA version it supports (empty without the nvidia
+	# kernel module; the CUDA line is missing from nvidia-smi before driver 410)
+	GPU_DRIVER=$(awk '/NVRM version/ {for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+[.][0-9]+([.][0-9]+)?$/) {print $i; exit}}' \
+		/proc/driver/nvidia/version 2>/dev/null)
+	GPU_CUDA=""
+	[ -n "$GPU_DRIVER" ] && GPU_CUDA=$(timeout -s KILL 20 "${NVIDIA_SMI:-nvidia-smi}" 2>/dev/null </dev/null |
+		sed -n 's/.*CUDA Version: *\([0-9][0-9.]*\).*/\1/p' | head -n 1)
 fi
 
 # A VM's disks and memory are the host's: no media type or ECC verdict from inside
@@ -171,6 +180,74 @@ USER_LOG=$(who | awk '{print $1}' | sort -u | wc -l)
 read -r PROCS_RUNNING PROCS_BLOCKED < <(awk '/^procs_running/ {r=$2} /^procs_blocked/ {b=$2} END {print r, b}' /proc/stat)
 # Zombies: exited children their parent has not reaped
 PROCS_ZOMBIE=$(ps -e -o stat= 2>/dev/null | grep -c '^Z')
+
+# Memory counters since boot from /proc/vmstat: OOM kills (kernel 4.13+, else empty),
+# pages swapped in and out, major page faults. The collector turns them into rates.
+read -r OOM_KILLS SWAP_IN_PAGES SWAP_OUT_PAGES MAJOR_FAULTS < <(awk '
+	$1 == "oom_kill" {o = $2} $1 == "pswpin" {i = $2} $1 == "pswpout" {w = $2} $1 == "pgmajfault" {m = $2}
+	END {print (o == "" ? "-" : o), (i == "" ? "-" : i), (w == "" ? "-" : w), (m == "" ? "-" : m)}' /proc/vmstat 2>/dev/null)
+undash() { [ "$1" = - ] || printf '%s' "$1"; }
+OOM_KILLS=$(undash "$OOM_KILLS") SWAP_IN_PAGES=$(undash "$SWAP_IN_PAGES")
+SWAP_OUT_PAGES=$(undash "$SWAP_OUT_PAGES") MAJOR_FAULTS=$(undash "$MAJOR_FAULTS")
+# The most recent OOM kill in the kernel log (readable without root unless
+# kernel.dmesg_restrict=1): when, which program, and its owner where the kernel
+# prints the UID (RHEL 6 "UID 500,", RHEL 9 "UID:500"; RHEL 7 prints none).
+# Line: epoch process uid
+OOM_LAST=$(dmesg 2>/dev/null | awk -v b="$BTIME" '
+	/Killed process [0-9]+/ {
+		t = ""; if (match($0, /^\[ *[0-9]+[.][0-9]+\]/)) { t = substr($0, RSTART + 1, RLENGTH - 2); gsub(/ /, "", t) }
+		name = ""; if (match($0, /\([^)]*\)/)) name = substr($0, RSTART + 1, RLENGTH - 2)
+		uid = ""; if (match($0, /UID:? ?[0-9]+/)) { uid = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", uid) }
+		last = (t == "" || b == "" ? "" : sprintf("%d", b + t)) "\t" name "\t" uid
+	}
+	END { if (last != "") print last }')
+OOM_LAST_AT="" OOM_LAST_PROCESS="" OOM_LAST_USER=""
+if [ -n "$OOM_LAST" ]; then
+	IFS=$'\t' read -r OOM_LAST_AT OOM_LAST_PROCESS oom_uid <<< "$OOM_LAST"
+	[ -n "$oom_uid" ] && OOM_LAST_USER=$(getent passwd "$oom_uid" | cut -d: -f1) && OOM_LAST_USER=${OOM_LAST_USER:-$oom_uid}
+fi
+
+# Open file handles: allocated minus free (always 0 free on 2.6+) and the system-wide limit
+read -r FH_ALLOC FH_FREE FH_MAX < /proc/sys/fs/file-nr
+FH_USED=""
+[[ $FH_ALLOC =~ ^[0-9]+$ && $FH_FREE =~ ^[0-9]+$ ]] && FH_USED=$((FH_ALLOC - FH_FREE))
+
+# Reboot pending, as needs-restarting -r judges it: a newer kernel installed than the
+# one running, or glibc / systemd updated since boot. Empty without rpm.
+REBOOT_REQUIRED="" REBOOT_REASON=""
+if command -v rpm >/dev/null 2>&1; then
+	NEWEST_KERNEL=$(timeout -s KILL 10 rpm -q kernel --qf '%{INSTALLTIME} %{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null </dev/null |
+		awk 'NF == 2 && $1 ~ /^[0-9]+$/' | sort -n | tail -n 1 | cut -d' ' -f2)
+	UPDATED_SINCE_BOOT=$(timeout -s KILL 10 rpm -q glibc systemd --qf '%{NAME} %{INSTALLTIME}\n' 2>/dev/null </dev/null |
+		awk -v b="$BTIME" 'NF == 2 && $2 ~ /^[0-9]+$/ && $2 > b && !seen[$1]++ {print $1}' | paste -sd, - | sed 's/,/, /g')
+	if [ -n "$NEWEST_KERNEL" ]; then
+		REBOOT_REQUIRED=0
+		if [ "$NEWEST_KERNEL" != "$(uname -r)" ]; then
+			REBOOT_REQUIRED=1 REBOOT_REASON="kernel $NEWEST_KERNEL installed"
+		fi
+		if [ -n "$UPDATED_SINCE_BOOT" ]; then
+			REBOOT_REQUIRED=1 REBOOT_REASON="${REBOOT_REASON:+$REBOOT_REASON; }$UPDATED_SINCE_BOOT updated since boot"
+		fi
+	fi
+fi
+
+# Time synchronisation: chrony (RHEL 7+), else ntpd (RHEL 6). time_sync is the daemon
+# that answered or "none"; offset is this clock minus the reference, ms (+ = ahead)
+TIME_SYNC=none TIME_SYNCED="" TIME_OFFSET_MS=""
+if TRACKING=$(timeout -s KILL 5 chronyc -n tracking 2>/dev/null </dev/null) && [ -n "$TRACKING" ]; then
+	TIME_SYNC=chrony
+	read -r TIME_SYNCED TIME_OFFSET_MS < <(printf '%s\n' "$TRACKING" | awk -F': *' '
+		$1 ~ /^System time/ { split($2, f, " "); off = sprintf("%.3f", f[1] * 1000 * (f[3] == "slow" ? -1 : 1)) }
+		$1 ~ /^Leap status/ { synced = ($2 ~ /Not synchronised/) ? 0 : 1 }
+		END { print (synced == "" ? "-" : synced), (off == "" ? "-" : off) }')
+elif PEERS=$(timeout -s KILL 5 ntpq -pn 2>/dev/null </dev/null) && [ -n "$PEERS" ]; then
+	# The peer ntpd follows starts with "*"; its offset is the peer minus this clock
+	TIME_SYNC=ntp
+	read -r TIME_SYNCED TIME_OFFSET_MS < <(printf '%s\n' "$PEERS" | awk '
+		/^\*/ && $9 ~ /^[-+]?[0-9.]+$/ { synced = 1; off = sprintf("%.3f", -$9) }
+		END { print (synced ? 1 : 0), (off == "" ? "-" : off) }')
+fi
+TIME_SYNCED=$(undash "$TIME_SYNCED") TIME_OFFSET_MS=$(undash "$TIME_OFFSET_MS")
 
 # Service health. systemd hosts use systemctl; RHEL 6 uses init scripts
 # (service status: 0 running, 1-2 dead with pid/lock file, 3 stopped).
@@ -455,7 +532,11 @@ BLOCK_DEVICES=$(awk '
 		printf "blk=%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", dev, name, $4, $6, $7, $8, $10, $11, $13
 	}' /proc/diskstats)
 
-# Per-interface counters for physical NICs and bonds (no lo, veth, bridges, docker)
+# Per-interface counters for physical NICs and bonds (no lo, veth, bridges, docker), then
+# link state: operstate, negotiated speed (Mb/s, empty when down), duplex, carrier_changes
+# (link up/down transitions since boot; missing on RHEL 6), the bond or team it belongs
+# to, and for a bond member its MII status and link failure count from /proc/net/bonding
+BONDING_DIR=${BONDING_DIR:-/proc/net/bonding}
 NETWORK=$(for dir in /sys/class/net/*; do
 	iface=${dir##*/}
 	[ -e "$dir/device" ] || [[ $iface == bond* || $iface == team* ]] || continue
@@ -464,7 +545,154 @@ NETWORK=$(for dir in /sys/class/net/*; do
 	for c in rx_bytes tx_bytes rx_packets tx_packets rx_errors tx_errors rx_dropped tx_dropped; do
 		printf '\t%s' "$(cat "$st/$c" 2>/dev/null)"
 	done
-	printf '\n'
+	speed=$(cat "$dir/speed" 2>/dev/null)
+	[[ $speed =~ ^[0-9]+$ ]] && [ "$speed" -gt 0 ] || speed=""
+	duplex=$(cat "$dir/duplex" 2>/dev/null)
+	[ "$duplex" = full ] || [ "$duplex" = half ] || duplex=""
+	master=""
+	[ -L "$dir/master" ] && master=$(basename "$(readlink "$dir/master")")
+	mii="" failures=""
+	if [ -n "$master" ] && [ -r "$BONDING_DIR/$master" ]; then
+		read -r mii failures < <(awk -v s="$iface" '
+			$0 == "Slave Interface: " s {f = 1; next}
+			f && /^Slave Interface:/ {exit}
+			f && /^MII Status:/ {m = $3}
+			f && /^Link Failure Count:/ {c = $4}
+			END {print (m == "" ? "-" : m), (c == "" ? "-" : c)}' "$BONDING_DIR/$master")
+	elif [ -r "$BONDING_DIR/$iface" ]; then
+		mii=$(awk '/^MII Status:/ {print $3; exit}' "$BONDING_DIR/$iface")
+	fi
+	printf '\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(cat "$dir/operstate" 2>/dev/null)" "$speed" "$duplex" \
+		"$(cat "$dir/carrier_changes" 2>/dev/null)" "$master" "$(undash "$mii")" "$(undash "$failures")"
+done)
+
+# NFS client statistics per mount from /proc/self/mountstats (in-memory counters: reading
+# them never waits on the server). Mounts that share one superblock (same server, mount
+# age and counters, e.g. two subdirectories of one export) are listed once. Per
+# operation: ops, transmissions (ops + retransmits), major timeouts, bytes (READ received,
+# WRITE sent), cumulative round-trip and execute ms (execute = what the program waited,
+# queueing included).
+# Line: mount source, READ ops trans timeouts bytes rtt exec, WRITE (same), GETATTR ops trans timeouts rtt exec
+MOUNTSTATS=${MOUNTSTATS:-/proc/self/mountstats}
+NFS_MOUNTS=$(timeout -s KILL 5 cat "$MOUNTSTATS" 2>/dev/null | awk '
+	function flush(   fp) {
+		if (mp == "") return
+		host = src; sub(/:.*/, "", host)
+		fp = host SUBSEP age SUBSEP op["READ"] SUBSEP op["WRITE"] SUBSEP op["GETATTR"]
+		if (!(fp in seen)) { seen[fp] = 1; printf "nfs=%s\t%s\t%s\t%s\t%s\n", mp, src, op["READ"], op["WRITE"], op["GETATTR"] }
+		mp = ""
+	}
+	/^device / {
+		flush()
+		if ($3 == "mounted" && $6 == "with" && $8 ~ /^nfs4?$/) {
+			src = $2; mp = $5; gsub(/\\040/, " ", mp); age = ""
+			op["READ"] = "\t\t\t\t\t"; op["WRITE"] = "\t\t\t\t\t"; op["GETATTR"] = "\t\t\t\t"
+		}
+		next
+	}
+	mp != "" && $1 == "age:" { age = $2 }
+	mp != "" && $1 ~ /^(READ|WRITE|GETATTR):$/ && NF >= 9 {
+		name = substr($1, 1, length($1) - 1)
+		# ops trans timeouts bytes_sent bytes_recv queue rtt execute [errors]
+		if (name == "GETATTR") op[name] = $2 "\t" $3 "\t" $4 "\t" $8 "\t" $9
+		else op[name] = $2 "\t" $3 "\t" $4 "\t" (name == "READ" ? $6 : $5) "\t" $8 "\t" $9
+	}
+	END { flush() }')
+
+# Graphics and compute devices (PCI class 03xx) from sysfs, without root. Board/BMC
+# and virtual display adapters are skipped. Each GPU reports its PCI ids, name (lspci)
+# and the kernel driver bound to it (nvidia, nouveau, amdgpu, radeon, i915, empty =
+# none), so the dashboard can say why CUDA cannot use it. GPUs on the nvidia driver
+# get live figures from nvidia-smi; old drivers reject fields they do not know, so
+# shorter field lists are tried in turn (compute_cap needs driver 510+).
+# Line: slot vendor_id device_id name driver memory_total_mb memory_used_mb util_percent
+#   mem_util_percent temperature_c power_w power_limit_w fan_percent pstate compute_mode
+#   ecc_uncorrected compute_cap smi_state
+#   smi_state (nvidia driver only): ok, error (nvidia-smi failed or did not list it) or
+#   missing (no nvidia-smi); numbers nvidia-smi reports as [N/A] or [Not Supported] are empty
+GPU_PCI_DIR=${GPU_PCI_DIR:-/sys/bus/pci/devices}
+NVIDIA_SMI=${NVIDIA_SMI:-nvidia-smi}
+GPU_SKIP_VENDORS=" 0x1a03 0x102b 0x15ad 0x1234 0x1013 0x1af4 0x1b36 0x1414 0x80ee "  # ASPEED, Matrox, VMware, QEMU, Cirrus, virtio, QXL, Hyper-V, VirtualBox
+# A function, not inline in $( ): bash 4.1 on RHEL 6 misparses case patterns there (see service_lines)
+gpu_devices() {
+	local d vendor driver
+	for d in "$GPU_PCI_DIR"/*; do
+		case $(cat "$d/class" 2>/dev/null) in 0x03*) ;; *) continue ;; esac
+		vendor=$(cat "$d/vendor" 2>/dev/null)
+		case $GPU_SKIP_VENDORS in *" $vendor "*) continue ;; esac
+		driver=""
+		[ -L "$d/driver" ] && driver=$(basename "$(readlink "$d/driver")")
+		printf '%s\t%s\t%s\t%s\n' "${d##*/}" "${vendor#0x}" "$(cat "$d/device" 2>/dev/null | sed 's/^0x//')" "$driver"
+	done
+}
+GPU_DEVICES=$(gpu_devices)
+SMI_ROWS="" SMI_STATE="" GPU_PROCS=""
+if printf '%s\n' "$GPU_DEVICES" | awk -F'\t' '$4 == "nvidia" {f = 1} END {exit !f}'; then
+	SMI_STATE=missing
+	if command -v "$NVIDIA_SMI" >/dev/null 2>&1; then
+		SMI_STATE=error
+		for fields in \
+			pci.bus_id,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,pstate,compute_mode,ecc.errors.uncorrected.volatile.total,compute_cap \
+			pci.bus_id,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,pstate,compute_mode \
+			pci.bus_id,name,memory.total,memory.used,utilization.gpu,temperature.gpu; do
+			out=$(timeout -s KILL 20 "$NVIDIA_SMI" --query-gpu="$fields" --format=csv,noheader,nounits 2>/dev/null </dev/null)
+			rc=$?
+			if [ $rc -eq 0 ] && [ -n "$out" ]; then
+				SMI_STATE=ok
+				# Columns in the gpu= order after slot/vendor/device/name/driver, keyed by bus id
+				SMI_ROWS=$(printf '%s\n' "$out" | awk -F', *' -v fields="$fields" '
+					function num(v) { return v ~ /^-?[0-9]+([.][0-9]+)?$/ ? v : "" }
+					function int_(v) { v = num(v); return v == "" ? "" : sprintf("%d", v) }
+					BEGIN { n = split(fields, name, ",") }
+					NF >= n {
+						delete v
+						for (i = 1; i <= n; i++) { x = $i; gsub(/^ +| +$/, "", x); v[name[i]] = x }
+						bus = tolower(v["pci.bus_id"]); bus = substr(bus, length(bus) - 11)
+						mode = v["compute_mode"]; if (mode ~ /^\[|N\/A/) mode = ""
+						ps = v["pstate"]; if (ps !~ /^P[0-9]+$/) ps = ""
+						cap = v["compute_cap"]; if (cap !~ /^[0-9]+[.][0-9]+$/) cap = ""
+						printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", bus, v["name"],
+							int_(v["memory.total"]), int_(v["memory.used"]), int_(v["utilization.gpu"]),
+							int_(v["utilization.memory"]), int_(v["temperature.gpu"]), num(v["power.draw"]),
+							num(v["power.limit"]), int_(v["fan.speed"]), ps, mode,
+							int_(v["ecc.errors.uncorrected.volatile.total"]), cap
+					}')
+				break
+			fi
+			[ $rc -eq 137 ] && break   # hung (a GPU that fell off the bus): do not wait again
+		done
+		# Processes using each GPU for compute, with their owners. Line: slot pid user used_memory_mb process
+		if [ "$SMI_STATE" = ok ]; then
+			GPU_PROCS=$(timeout -s KILL 20 "$NVIDIA_SMI" --query-compute-apps=gpu_bus_id,pid,used_memory,process_name \
+				--format=csv,noheader,nounits 2>/dev/null </dev/null | while IFS=, read -r bus pid mem pname; do
+					pid=${pid// /}
+					[[ $pid =~ ^[0-9]+$ ]] || continue
+					bus=$(printf '%s' "$bus" | tr -d ' ' | tr 'A-F' 'a-f'); bus=${bus: -12}
+					mem=${mem// /}; [[ $mem =~ ^[0-9]+$ ]] || mem=""
+					pname=${pname# }; pname=${pname##*/}
+					printf 'gpuproc=%s\t%s\t%s\t%s\t%s\n' "$bus" "$pid" "$(stat -c %U "/proc/$pid" 2>/dev/null)" "$mem" "${pname//$'\t'/ }"
+				done)
+		fi
+	fi
+fi
+GPUS=$(printf '%s\n' "$GPU_DEVICES" | while IFS=$'\t' read -r slot vendor device driver; do
+	[ -n "$slot" ] || continue
+	# lspci -mm: slot "class" "vendor" "device" ...; "Device 1fb2" means pci.ids does not know it
+	name=$(lspci -mm -s "$slot" 2>/dev/null | awk -F'"' 'NR == 1 && $6 !~ /^Device [0-9a-f]+$/ {print $6}')
+	smi="" state=""
+	if [ "$driver" = nvidia ]; then
+		state=$SMI_STATE
+		smi=$(printf '%s\n' "$SMI_ROWS" | awk -F'\t' -v b="$slot" '$1 == b' | head -n 1)
+		[ -z "$smi" ] && [ "$state" = ok ] && state=error
+	fi
+	if [ -n "$smi" ]; then
+		IFS=$'\t' read -r _ smi_name rest <<< "$smi"
+		[ -n "$smi_name" ] && name=$smi_name
+		cols=$(printf '%s\n' "$smi" | cut -f3-)
+	else
+		cols=$'\t\t\t\t\t\t\t\t\t\t\t'
+	fi
+	printf 'gpu=%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$slot" "$vendor" "$device" "${name//$'\t'/ }" "$driver" "$cols" "$state"
 done)
 
 # Hardware health readable without root. Every source is optional: a missing
@@ -588,6 +816,8 @@ if $kv; then
 			echo "nproc_soft=$NPROC_SOFT"
 			echo "edac_loaded=$EDAC"
 			[ -n "$HWINFO_LINES" ] && echo "$HWINFO_LINES"
+			echo "gpu_driver_version=$(clean "$GPU_DRIVER")"
+			echo "gpu_cuda_version=$(clean "$GPU_CUDA")"
 		fi
 		echo "virtual_cpus=$VCPU"
 		echo "ram_used=$RAM_USED"
@@ -639,6 +869,23 @@ if $kv; then
 		echo "smart_cache_written_at=$SMART_WRITTEN"
 		echo "smart_cache_age_seconds=$SMART_AGE"
 		[ -n "$SMART_LINES" ] && echo "$SMART_LINES"
+		echo "oom_kills=$OOM_KILLS"
+		echo "swap_in_pages=$SWAP_IN_PAGES"
+		echo "swap_out_pages=$SWAP_OUT_PAGES"
+		echo "major_faults=$MAJOR_FAULTS"
+		echo "oom_last_at=$OOM_LAST_AT"
+		echo "oom_last_process=$(clean "$OOM_LAST_PROCESS")"
+		echo "oom_last_user=$(clean "$OOM_LAST_USER")"
+		echo "file_handles_used=$FH_USED"
+		echo "file_handles_max=$FH_MAX"
+		echo "reboot_required=$REBOOT_REQUIRED"
+		echo "reboot_reason=$(clean "$REBOOT_REASON")"
+		echo "time_sync=$TIME_SYNC"
+		echo "time_synced=$TIME_SYNCED"
+		echo "time_offset_ms=$TIME_OFFSET_MS"
+		[ -n "$NFS_MOUNTS" ] && echo "$NFS_MOUNTS"
+		[ -n "$GPUS" ] && echo "$GPUS"
+		[ -n "$GPU_PROCS" ] && echo "$GPU_PROCS"
 		# Last, so they cover the whole run; the collector compares collected_at with its own clock
 		echo "script_seconds=$SECONDS"
 		echo "collected_at=$(date +%s)"
@@ -675,5 +922,14 @@ else
 	printf "%s\n" "${TEMPERATURES}" | awk -F'\t' 'NF {printf "%-25s: %.1f C (limit %s)\n", "Temp " $2 " " $3, $4 / 1000, ($5 != "" ? $5 / 1000 " C" : "n/a")}'
 	printf "%s\n" "${SMART_LINES}" | awk -F'\t' 'NF {sub("smart=", "", $1); printf "%-25s: %s, %s, %s h on, %s C\n", "SMART " $1, $3, $8, $10, $9}'
 	printf "%-25s: ECC %s corrected, %s uncorrected; %s CPU throttle events\n" "Hardware" "${ECC_CE:-n/a}" "${ECC_UE:-n/a}" "${THROTTLE:-n/a}"
+	printf "%-25s: %s OOM kills since boot%s; swapped in %s / out %s pages; %s major faults\n" "Memory events" \
+		"${OOM_KILLS:-n/a}" "${OOM_LAST_PROCESS:+, last killed $OOM_LAST_PROCESS${OOM_LAST_USER:+ ($OOM_LAST_USER)}}" \
+		"${SWAP_IN_PAGES:-n/a}" "${SWAP_OUT_PAGES:-n/a}" "${MAJOR_FAULTS:-n/a}"
+	printf "%-25s: %s of %s\n" "Open files" "${FH_USED:-?}" "${FH_MAX:-?}"
+	printf "%-25s: %s\n" "Reboot pending" "$([ "$REBOOT_REQUIRED" = 1 ] && echo "yes ($REBOOT_REASON)" || echo "${REBOOT_REQUIRED:+no}")"
+	printf "%-25s: %s, synchronised %s, offset %s ms\n" "Time sync" "$TIME_SYNC" "${TIME_SYNCED:-?}" "${TIME_OFFSET_MS:-?}"
+	printf "%s\n" "${NFS_MOUNTS}" | awk -F'\t' 'NF {sub("nfs=", "", $1); printf "%-25s: %s, %s reads, %s writes, %s getattr\n", "NFS " $1, $2, $3, $9, $15}'
+	printf "%s\n" "${GPUS}" | awk -F'\t' 'NF {sub("gpu=", "", $1); printf "%-25s: %s [%s:%s] driver %s%s%s\n", "GPU " $1, ($4 != "" ? $4 : "unknown"), $2, $3, ($5 != "" ? $5 : "none"), ($6 != "" ? sprintf(", %s/%s MiB, %s%% busy, %s C", $7, $6, $8, $10) : ""), ($17 != "" ? ", compute " $17 : "") ($18 != "" ? ", nvidia-smi " $18 : "")}'
+	printf "%s\n" "${GPU_PROCS}" | awk -F'\t' 'NF {sub("gpuproc=", "", $1); printf "%-25s: %s (%s, pid %s) %s MiB\n", "GPU process " $1, $5, $3, $2, $4}'
 	printf "%-25s: %s (RX: %s bytes, TX: %s bytes)\n" "Network" "${NET_IFACE}" "${NET_RX_BYTES}" "${NET_TX_BYTES}"
 fi

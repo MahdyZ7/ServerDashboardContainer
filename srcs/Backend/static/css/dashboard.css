@@ -543,6 +543,9 @@
 }
 .fleet-hw.is-warn { color: #C66A00; }
 [data-theme="dark"] .fleet-hw.is-warn { color: var(--warn); }
+.fleet-hw-gpu { display: block; color: var(--ink-soft); font-weight: 500; }
+.fleet-hw-gpu.is-warn { color: #C66A00; font-weight: 400; }
+[data-theme="dark"] .fleet-hw-gpu.is-warn { color: var(--warn); }
 
 /* Servers that miss the job's requirements: listed last, dimmed, with the reason */
 .fleet-row.is-unmet td { opacity: 0.55; }
@@ -560,6 +563,8 @@
 [data-theme="dark"] .fleet-unmet { color: var(--warn); }
 
 .server-info-value .cell-subline { max-width: none; white-space: normal; }
+/* GPU names, verdicts and who uses the GPU wrap instead of being cut */
+.data-table .cell-gpu .cell-subline { max-width: 22rem; white-space: normal; }
 .mount-mark.is-ok { color: var(--ok); }
 .mount-mark.is-warn { color: var(--warn); }
 .mount-mark.is-crit { color: var(--crit); }
