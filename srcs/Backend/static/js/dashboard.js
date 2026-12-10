@@ -257,6 +257,7 @@
         const req = {};
         if (form.min_isa.value) req.min_isa = form.min_isa.value;
         if (form.ecc.checked) req.ecc = true;
+        if (form.gpu?.checked) req.gpu = true;
         const ram = parseFloat(form.min_free_ram_gb.value);
         if (ram > 0) req.min_free_ram_gb = ram;
         form.querySelector('.fleet-filters-clear').hidden = !Object.keys(req).length;
@@ -271,6 +272,7 @@
             const saved = JSON.parse(localStorage.getItem(FLEET_FILTER_KEY) || '{}');
             form.min_isa.value = saved.min_isa || '';
             form.ecc.checked = !!saved.ecc;
+            if (form.gpu) form.gpu.checked = !!saved.gpu;
             form.min_free_ram_gb.value = saved.min_free_ram_gb || '';
         } catch (e) { /* ignore a corrupt saved filter */ }
         let timer;
@@ -296,12 +298,35 @@
         const ghz = hw.cpu_max_ghz || hw.cpu_base_ghz;
         const ecc = { yes: 'ECC', no: 'no ECC' }[hw.ecc] || (hw.virtual_machine ? 'VM' : null);
         const parts = [ghz ? `${ghz.toFixed(1)} GHz` : null, hw.isa_level ? `v${hw.isa_level}` : null, ecc].filter(Boolean);
-        if (!parts.length) return '';
+        const gpu = gpuToken(hw);
+        if (!parts.length && !gpu) return '';
         const memory = hw.mem_type ? `${hw.mem_type}${hw.mem_speed_mts ? `-${hw.mem_speed_mts}` : ''}` : null;
         const title = [hw.cpu_model_full, hw.isa_name, hw.cpu_extensions?.length ? `Extensions: ${hw.cpu_extensions.join(', ')}` : null,
-            memory ? `Memory: ${memory}${hw.dimms_populated ? `, ${hw.dimms_populated} of ${hw.dimm_slots ?? '?'} slots used` : ''}` : null]
+            memory ? `Memory: ${memory}${hw.dimms_populated ? `, ${hw.dimms_populated} of ${hw.dimm_slots ?? '?'} slots used` : ''}` : null,
+            ...(hw.gpus || []).map(g => `GPU: ${g.name} (${g.verdict})`)]
             .filter(Boolean).join('\n');
-        return `<span class="fleet-hw${hw.ecc === 'no' ? ' is-warn' : ''}" title="${escapeHtml(title)}">${escapeHtml(parts.join(' · '))}</span>`;
+        const text = escapeHtml(parts.join(' · '));
+        // The GPU gets its own line so the server column stays narrow
+        const gpuHtml = gpu ? `<span class="fleet-hw-gpu${gpu.warn ? ' is-warn' : ''}">${escapeHtml(gpu.text)}</span>` : '';
+        return `<span class="fleet-hw${hw.ecc === 'no' ? ' is-warn' : ''}" title="${escapeHtml(title)}">${text}${gpuHtml}</span>`;
+    }
+
+    /**
+     * GPU token for the hardware line: the CUDA GPUs ("2× RTX A4000"), or a warning for an
+     * NVIDIA card CUDA cannot use. Graphics-only cards (server VGA, old AMD FirePro) add nothing.
+     */
+    function gpuToken(hw) {
+        const gpus = hw?.gpus || [];
+        const cuda = gpus.filter(g => g.cuda);
+        if (cuda.length) {
+            const names = [...new Set(cuda.map(g => g.short_name))];
+            const label = names.length === 1 ? `${cuda.length > 1 ? `${cuda.length}× ` : ''}NVIDIA ${names[0]}` : `${cuda.length} NVIDIA GPUs`;
+            const lost = gpus.some(g => g.status === 'not_responding');
+            return { text: lost ? `${label} · one lost` : label, warn: lost };
+        }
+        if (gpus.some(g => g.status === 'not_responding')) return { text: 'GPU not responding', warn: true };
+        if (gpus.some(g => g.vendor === 'NVIDIA')) return { text: 'NVIDIA GPU · no driver', warn: true };
+        return null;
     }
 
     /**
@@ -678,6 +703,10 @@
             rows.push(infoRow('Memory modules', `${escapeHtml(hw.mem_type || '')}${speed}${rated}${hw.mem_type ? ' · ' : ''}${ecc}
                 ${slots ? `<span class="cell-subline">${slots}</span>` : ''}`));
         }
+        (hw.gpus || []).forEach((g, i, all) => {
+            const label = all.length > 1 ? `${g.cuda ? 'GPU' : 'Graphics'} ${i + 1}` : (g.cuda ? 'GPU' : 'Graphics');
+            rows.push(infoRow(label, gpuSpec(g, hw.gpu_driver_version)));
+        });
         if (hw.glibc_version || hw.kernel_release) {
             rows.push(infoRow('Kernel / glibc', `glibc ${escapeHtml(hw.glibc_version || '?')}
                 <span class="cell-subline">${escapeHtml(hw.kernel_release || '')}</span>`));
@@ -690,6 +719,21 @@
                 <span class="cell-subline">hard ${formatLimit(hw.nofile_hard)} · ${formatLimit(hw.nproc_soft)} processes</span>`));
         }
         return rows.join('');
+    }
+
+    // GPU states CUDA cannot use although it could: worth a warning tone, unlike plain graphics cards
+    const GPU_WARN = new Set(['not_responding', 'no_driver', 'nouveau', 'other_driver']);
+
+    /** PCI address without the usual 0000: domain, as lspci prints it */
+    const shortSlot = slot => (slot || '?').replace(/^0000:/, '');
+
+    /** One GPU for a spec sheet: name, then what it can do (CUDA, memory) or why not */
+    function gpuSpec(g, driverVersion) {
+        const extra = [g.memory_total_gb ? `${g.memory_total_gb} GB` : null,
+                       g.cuda && driverVersion ? `driver ${driverVersion}` : null].filter(Boolean);
+        const verdict = escapeHtml(g.verdict) + (extra.length ? ` · ${escapeHtml(extra.join(' · '))}` : '');
+        return `<span title="${escapeHtml(`PCI ${shortSlot(g.slot)}${g.driver ? `, ${g.driver} driver` : ', no driver'}`)}">${escapeHtml(g.name)}</span>
+            <span class="cell-subline">${GPU_WARN.has(g.status) ? `<span class="text-warn">${verdict}</span>` : verdict}</span>`;
     }
 
     /**
@@ -936,6 +980,148 @@
         </div>`;
     }
 
+    /** Link state under the interface name: "up · 10 Gb/s", "down", "in bond0", flaps */
+    function linkLine(n) {
+        const parts = [];
+        if (n.operstate && n.operstate !== 'up' && n.operstate !== 'unknown') {
+            // A spare port without a cable is normal; bond members that lose link are flagged below
+            parts.push(n.operstate === 'down' ? 'no link' : escapeHtml(n.operstate));
+        } else if (n.speed_mbps) {
+            const speed = n.speed_mbps >= 1000 ? `${+(n.speed_mbps / 1000).toFixed(1)} Gb/s` : `${n.speed_mbps} Mb/s`;
+            const half = n.duplex === 'half';
+            parts.push(half ? `<span class="text-warn" title="Half duplex: usually a failed autonegotiation">${speed} half duplex</span>` : speed);
+        }
+        if (n.master) {
+            const down = n.mii_status && n.mii_status !== 'up';
+            parts.push(down ? `<span class="text-warn">in ${escapeHtml(n.master)}, link ${escapeHtml(n.mii_status)}</span>` : `in ${escapeHtml(n.master)}`);
+        }
+        const flaps = (n.carrier_changes_delta || 0) + (n.link_failures_delta || 0);
+        if (flaps) parts.push(`<span class="text-warn" title="Link went down and up since the previous collection">dropped ${flaps}×</span>`);
+        return parts.length ? `<span class="cell-subline">${parts.join(' · ')}</span>` : '';
+    }
+
+    /** One NFS mount: call rate, throughput, wait per call and resent calls since the previous run */
+    function nfsRow(f) {
+        const ms = v => v == null ? null : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
+        const slow = (f.read_ms ?? 0) >= 100 || (f.write_ms ?? 0) >= 100 || (f.getattr_ms ?? 0) >= 50;
+        const wait = [['read', f.read_ms], ['write', f.write_ms], ['lookup', f.getattr_ms]]
+            .filter(([, v]) => v != null).map(([k, v]) => `${k} ${ms(v)}`);
+        const resent = (f.retrans_delta || 0) + (f.timeouts_delta || 0);
+        return `<tr>
+            <td><strong>${escapeHtml(f.mount_point)}</strong>
+                <span class="cell-subline" title="${escapeHtml(f.source || '')}">${escapeHtml(f.source || '')}</span></td>
+            <td class="cell-numeric">${f.ops_per_sec != null ? f.ops_per_sec.toFixed(1) : '—'}</td>
+            <td class="cell-numeric">${rate(f.read_bps)}</td>
+            <td class="cell-numeric">${rate(f.write_bps)}</td>
+            <td class="cell-numeric${slow ? ' text-warn' : ''}" title="Average time from sending a call to its answer">${wait.length ? wait.join('<br>') : f.ops_per_sec != null ? '<span class="cell-muted">idle</span>' : '—'}</td>
+            <td class="cell-numeric${f.timeouts_delta ? ' text-warn' : ''}"${f.timeouts_delta ? ` title="${f.timeouts_delta} timed out"` : ''}>${f.retrans_delta == null ? '—' : resent}</td>
+        </tr>`;
+    }
+
+    /**
+     * GPU table: live figures for CUDA GPUs; graphics-only cards and NVIDIA cards
+     * without a driver get one muted line saying what they can and cannot do.
+     * Nothing at all on a server without any GPU.
+     */
+    function gpuTable(rows, m, table) {
+        if (!rows?.length) return '';
+        const pct = v => v == null ? '<span class="cell-muted">—</span>' : usageBar(v, `${v}%`);
+        // Live columns only when some GPU has live figures; otherwise one line per card
+        const live = rows.some(g => g.summary?.cuda && g.smi_state === 'ok');
+        const body = rows.map(g => {
+            const s = g.summary || {};
+            const name = `<strong>${escapeHtml(s.name || g.name || g.slot)}</strong>`;
+            if (!s.cuda || g.smi_state !== 'ok') {
+                const tone = GPU_WARN.has(s.status) ? 'text-warn' : 'cell-muted';
+                return `<tr>
+                    <td class="cell-gpu">${name}<span class="cell-subline">${escapeHtml(shortSlot(g.slot))}${g.driver ? ` · ${escapeHtml(g.driver)} driver` : ''}</span></td>
+                    <td${live ? ' colspan="5"' : ''}><span class="${tone}">${escapeHtml(s.verdict || '')}</span></td></tr>`;
+            }
+            const mem = g.memory_total_mb
+                ? usageBar(g.memory_used_mb / g.memory_total_mb * 100,
+                    `${(g.memory_used_mb / 1024).toFixed(1)} / ${(g.memory_total_mb / 1024).toFixed(0)} GB`)
+                : '<span class="cell-muted">—</span>';
+            const holders = {};
+            (g.processes || []).forEach(p => {
+                const u = p.username || `pid ${p.pid}`;
+                holders[u] = (holders[u] || 0) + (p.used_memory_mb || 0);
+            });
+            const who = Object.entries(holders).sort((a, b) => b[1] - a[1])
+                .map(([u, mb]) => `${escapeHtml(u)} ${(mb / 1024).toFixed(1)} GB`).join(', ');
+            const hot = g.temperature_c >= 85;
+            const power = g.power_w != null ? `${Math.round(g.power_w)}${g.power_limit_w ? ` / ${Math.round(g.power_limit_w)}` : ''} W` : '—';
+            return `<tr>
+                <td class="cell-gpu">${name}<span class="cell-subline">${escapeHtml(s.verdict || '')}</span>
+                    ${who ? `<span class="cell-subline" title="Processes using this GPU">Used by ${who}</span>` : ''}</td>
+                <td>${pct(g.util_percent)}</td>
+                <td>${mem}</td>
+                <td class="cell-numeric${hot ? ' text-warn' : ''}">${g.temperature_c != null ? `${g.temperature_c} °C` : '—'}</td>
+                <td class="cell-numeric">${power}</td>
+                <td class="cell-numeric">${g.ecc_uncorrected ? `<span class="text-warn">${g.ecc_uncorrected} ECC errors</span>` : escapeHtml(g.pstate || '—')}</td>
+            </tr>`;
+        }).join('');
+        const caption = rows.some(g => g.summary?.cuda) ? 'GPUs' : 'Graphics';
+        const driver = m.gpu_driver_version ? ` · NVIDIA driver ${escapeHtml(m.gpu_driver_version)}` : '';
+        const head = live
+            ? [['Device'], ['Busy'], ['Memory'], ['Temp', 'col-numeric'], ['Power', 'col-numeric'], ['State', 'col-numeric']]
+            : [['Device'], ['GPU computing']];
+        return table(`${caption}${driver}`, head, body, '');
+    }
+
+    function fmtAgo(iso) {
+        const t = Date.parse(iso);
+        if (!t) return '';
+        const h = (Date.now() - t) / 3.6e6;
+        return h < 1 ? `${Math.max(1, Math.round(h * 60))} min ago` : h < 48 ? `${Math.round(h)} h ago` : `${Math.round(h / 24)} days ago`;
+    }
+
+    /** Memory events, open files, clock and pending updates as label / value lines */
+    function machineFacts(m) {
+        const lines = [];
+        const badge = (tone, text) => `<span class="status-badge ${tone}"><span class="status-dot"></span>${text}</span>`;
+        // Memory: swapping now and the last out-of-memory kill
+        const mem = [];
+        if (m.swap_in_pps != null || m.swap_out_pps != null) {
+            const total = (m.swap_in_pps || 0) + (m.swap_out_pps || 0);
+            mem.push(total >= 1
+                ? `<span class="${total >= 256 ? 'text-warn' : ''}">Swapping ${Math.round(m.swap_in_pps || 0)} pages/s in, ${Math.round(m.swap_out_pps || 0)} out</span>`
+                : 'Not swapping');
+        }
+        if (m.oom_last_at) {
+            const who = [m.oom_last_process, m.oom_last_user ? `of ${m.oom_last_user}` : null].filter(Boolean).join(' ');
+            const recent = Date.now() - Date.parse(m.oom_last_at) < 24 * 3.6e6;
+            mem.push(`<span class="${recent ? 'text-warn' : ''}" title="${escapeHtml(formatUserTimestamp(m.oom_last_at))}">Out of memory killed ${escapeHtml(who || 'a process')} ${fmtAgo(m.oom_last_at)}</span>`);
+        } else if (m.oom_kills > 0) {
+            mem.push(`${m.oom_kills} out-of-memory kill${m.oom_kills > 1 ? 's' : ''} since boot`);
+        } else if (m.oom_kills === 0) {
+            mem.push(mem.length ? 'no out-of-memory kills since boot' : 'No out-of-memory kills since boot');
+        }
+        if (mem.length) lines.push(['Memory', mem.join(' · ')]);
+
+        if (m.file_handles_used != null && m.file_handles_max) {
+            const used = Number(m.file_handles_used), max = Number(m.file_handles_max);
+            const pct = used / max * 100;
+            // Newer kernels report LONG_MAX: no system-wide limit, only the per-login one
+            lines.push(['Open files', max > 1e15
+                ? `${used.toLocaleString()} system-wide, no system limit`
+                : `<span class="${pct >= 80 ? 'text-warn' : ''}">${used.toLocaleString()} of ${max.toLocaleString()} system-wide (${pct < 1 ? '<1' : Math.round(pct)}%)</span>`]);
+        }
+
+        if (m.time_sync) {
+            const off = m.time_offset_ms == null ? null : Number(m.time_offset_ms);
+            const offText = off == null ? '' : `, ${Math.abs(off) < 1 ? 'within 1 ms' : `${off > 0 ? '+' : '−'}${Math.abs(off) < 1000 ? `${Math.round(Math.abs(off))} ms` : `${(Math.abs(off) / 1000).toFixed(1)} s`}`}`;
+            const tool = { chrony: 'chrony', ntp: 'ntpd' }[m.time_sync];
+            lines.push(['Clock', tool
+                ? (m.time_synced === false ? badge('status-warning', `${tool} not synchronised${escapeHtml(offText)}`) : `Synchronised by ${tool}${escapeHtml(offText)}`)
+                : badge('status-warning', 'No time sync service running')]);
+        }
+
+        if (m.reboot_required) {
+            lines.push(['Updates', `Reboot pending: ${escapeHtml(m.reboot_reason || 'updates installed since boot')}`]);
+        }
+        return lines.map(([label, html]) => `<span class="fig-label">${label}</span><div>${html}</div>`).join('');
+    }
+
     const MEDIA_LABEL = { nvme: 'NVMe SSD', ssd: 'SSD', hdd: 'HDD', mixed: 'SSD + HDD', network: 'network', virtual: 'virtual disk' };
 
     async function loadMachineDetail(serverName) {
@@ -944,10 +1130,11 @@
         if (!body || !serverName) return;
         body.innerHTML = '<div class="spinner" style="margin: 1rem 0;"></div>';
 
-        let fs, io, net, svc, smart, raid;
+        let fs, io, net, svc, smart, raid, nfs, gpus;
         try {
-            [fs, io, net, svc, smart, raid] = await Promise.all(['filesystems', 'disk-io', 'network', 'services', 'disk-health', 'raid']
-                .map(detail => API.getServerDetail(serverName, detail)));
+            [fs, io, net, svc, smart, raid, nfs, gpus] = await Promise.all(
+                ['filesystems', 'disk-io', 'network', 'services', 'disk-health', 'raid', 'nfs', 'gpus']
+                    .map(detail => API.getServerDetail(serverName, detail)));
         } catch (error) {
             console.error('Error loading machine detail:', error);
             body.innerHTML = `<div class="empty-state"><p>Failed to load details for ${escapeHtml(serverName)}.</p>
@@ -1005,7 +1192,7 @@
             const problems = (n.rx_errors_delta || 0) + (n.tx_errors_delta || 0);
             const drops = (n.rx_dropped_delta || 0) + (n.tx_dropped_delta || 0);
             return `<tr>
-                <td><strong>${escapeHtml(n.interface)}</strong></td>
+                <td><strong>${escapeHtml(n.interface)}</strong>${linkLine(n)}</td>
                 <td class="cell-numeric">${rate(n.rx_bps)}</td>
                 <td class="cell-numeric">${rate(n.tx_bps)}</td>
                 <td class="cell-numeric ${problems ? 'text-warn' : ''}">${n.rx_errors_delta == null ? '—' : problems}</td>
@@ -1065,10 +1252,14 @@
                     <span class="fig-label">Pressure stalls</span>
                     <div>${pressure}</div>
                     ${raidLine ? `<span class="fig-label">Software RAID</span><div class="machine-services">${raidLine}</div>` : ''}
+                    ${machineFacts(m)}
                 </div>
             </div>
             ${table('Filesystems', [['Mount'], ['Type'], ['Used'], ['Free', 'col-numeric'], ['Size', 'col-numeric'], ['Inodes', 'col-numeric']],
                     fsRows, 'No filesystem data yet.')}
+            ${gpuTable(gpus.data, m, table)}
+            ${nfs.data.length ? table('NFS mounts', [['Mount'], ['Calls/s', 'col-numeric'], ['Read', 'col-numeric'], ['Write', 'col-numeric'],
+                    ['Wait per call', 'col-numeric'], ['Resent', 'col-numeric']], nfs.data.map(nfsRow).join(''), '') : ''}
             <div class="machine-grid">
                 ${table('Disks', [['Device'], ['Read', 'col-numeric'], ['Write', 'col-numeric'], ['IOPS', 'col-numeric'], ['Busy'], ['Wait', 'col-numeric']],
                         ioRows, 'No disk data yet.')}

@@ -14,6 +14,8 @@
 
 .server-head .section-deck strong { font-weight: 600; color: var(--ink); }
 .server-head .lede-crit { color: var(--crit); }
+.server-head .lede-warn { color: #C66A00; }
+[data-theme="dark"] .server-head .lede-warn { color: var(--warn); }
 
 .server-head-meta {
     display: flex;

@@ -445,3 +445,159 @@ def test_standby_and_unsupported_disks_are_quiet():
     quiet = [_disk(health="standby", exit_status=2, temperature_c=None),
              _disk(device="sdb", health="unsupported", exit_status=4, temperature_c=None, power_on_hours=None)]
     assert _hardware(disk_health_by_server=quiet) == []
+
+
+# ── Phase 5: memory events, system state, NFS, NIC links, GPUs ──────────────
+
+from utils.insights import gpu_display_name, gpu_summary  # noqa: E402
+
+
+def _titles(items):
+    return sorted((i["severity"], i["title"]) for i in items)
+
+
+def test_oom_kill_names_the_program_and_its_owner_for_a_day():
+    recent = server("a", oom_last_at=NOW - timedelta(hours=3), oom_last_process="vcs", oom_last_user="alice",
+                    oom_kills_delta=2)
+    old = server("b", oom_last_at=NOW - timedelta(days=3), oom_last_process="java")
+    counter_only = server("c", oom_kills_delta=1)  # kernel log not readable: the counter still tells
+    items = build_attention_items([recent, old, counter_only], {}, {}, THRESHOLDS, NOW)
+    assert _titles(items) == [("warning", "a ran out of memory and killed vcs (alice)"),
+                              ("warning", "c killed 1 process for lack of memory")]
+    a = next(i for i in items if i["server"] == "a")
+    assert "3 h ago" in a["detail"] and "2 processes were killed" in a["detail"] and "Tell alice" in a["action"]
+
+
+def test_swap_traffic_decides_between_thrashing_and_idle_pages():
+    thrash = server("a", swap_percentage=20, swap_in_pps=300.0, swap_out_pps=100.0)
+    idle = server("b", swap_percentage=80, swap_in_pps=0.0, swap_out_pps=1.5)
+    unknown = server("c", swap_percentage=80)  # first run after an upgrade: no rate yet
+    assert _titles(build_attention_items([thrash, idle, unknown], {}, {}, THRESHOLDS, NOW)) == [
+        ("info", "b swap is 80% used but quiet"), ("warning", "a is swapping heavily"),
+        ("warning", "c swap is 80% used")]
+
+
+def test_file_handles_reboot_pending_and_time_sync():
+    items = build_attention_items([
+        server("a", file_handles_used=96, file_handles_max=100),
+        server("b", reboot_required=True, reboot_reason="kernel 5.14.0-741.32.1.el9_9.x86_64 installed"),
+        server("c", time_sync="none"),
+        server("d", time_sync="chrony", time_synced=False),
+        server("e", time_sync="ntp", time_synced=False, clock_skew_seconds=-400),  # folded into the skew item
+        server("f", time_sync="chrony", time_synced=True, file_handles_used=10, file_handles_max=2 ** 63 - 1),
+    ], {}, {}, THRESHOLDS, NOW)
+    assert _titles(items) == [("critical", "a is running out of open files"),
+                              ("info", "b needs a reboot to finish updates"),
+                              ("warning", "c has no time synchronisation running"),
+                              ("warning", "d clock is not synchronised"),
+                              ("warning", "e clock is 400 s behind")]
+    skew = next(i for i in items if i["server"] == "e")
+    assert "ntpd is running but has no usable time server" in skew["detail"] and "ntpq -pn" in skew["action"]
+    assert next(i for i in items if i["server"] == "b")["detail"].startswith("Kernel 5.14.0")
+
+
+def _nfs(source="nas:/lab", **rates):
+    row = {"mount_point": "/lab", "source": source, "read_ms": 5.0, "write_ms": 8.0, "getattr_ms": 1.0,
+           "retrans_delta": 0, "timeouts_delta": 0, "ops_delta": 5000}
+    row.update(rates)
+    return row
+
+
+def test_nfs_problems_are_grouped_per_export():
+    servers = [server("a"), server("b"), server("c")]
+    # Slow everywhere: the NFS server; timeouts on one: that client's path
+    nfs = {"a": [_nfs(read_ms=250.0)], "b": [_nfs(read_ms=180.0, timeouts_delta=3)], "c": [_nfs(getattr_ms=60.0)]}
+    items = build_attention_items(servers, {}, {}, THRESHOLDS, NOW, nfs_by_server=nfs)
+    assert _titles(items) == [("warning", "NFS /lab is slow"), ("warning", "NFS /lab stopped answering")]
+    slow = next(i for i in items if i["title"].endswith("slow"))
+    assert "every server that mounts it" in slow["detail"] and "storage administrator" in slow["action"]
+    stopped = next(i for i in items if "stopped" in i["title"])
+    assert stopped["server"] == "b" and "(fine on a, c)" in stopped["detail"]
+
+
+def test_nfs_retransmits_need_a_rate_and_a_count():
+    nfs = {"a": [_nfs(retrans_delta=60, ops_delta=1000)], "b": [_nfs(retrans_delta=5, ops_delta=50)]}
+    items = build_attention_items([server("a"), server("b")], {}, {}, THRESHOLDS, NOW, nfs_by_server=nfs)
+    assert [(i["server"], i["title"]) for i in items] == [("a", "NFS /lab calls are being resent")]
+    assert "a 60 (6.0%)" in items[0]["detail"]
+
+
+def test_link_state_items():
+    nics = [
+        {"interface": "em1", "operstate": "up", "speed_mbps": 100, "duplex": "full", "carrier_changes_delta": 0},
+        {"interface": "em2", "operstate": "up", "speed_mbps": 1000, "duplex": "full", "carrier_changes_delta": 6},
+        {"interface": "em3", "operstate": "down", "master": "bond0", "mii_status": "down"},
+        {"interface": "em4", "operstate": "up", "speed_mbps": 10000, "master": "bond0", "mii_status": "up",
+         "link_failures_delta": 1},
+        {"interface": "p1p1", "operstate": "down", "speed_mbps": None, "carrier_changes_delta": 1},  # unused port
+        {"interface": "em5", "operstate": "up", "speed_mbps": 1000, "duplex": "half"},
+    ]
+    items = build_attention_items([server("a")], {}, {}, THRESHOLDS, NOW, network_by_server={"a": nics})
+    assert _titles(items) == [("warning", "a bond0 member em3 is down"), ("warning", "a em1 is linked at 100 Mb/s"),
+                              ("warning", "a em2 link is dropping"), ("warning", "a em4 link is dropping"),
+                              ("warning", "a em5 runs at half duplex")]
+    assert "3 times" in next(i for i in items if "em2" in i["title"])["detail"]
+
+
+def _gpu(**overrides):
+    row = {"slot": "0000:3b:00.0", "vendor_id": "10de", "device_id": "1c30", "name": "Quadro P2000",
+           "driver": "nvidia", "smi_state": "ok", "memory_total_mb": 5120, "memory_used_mb": 512,
+           "util_percent": 60, "temperature_c": 60, "ecc_uncorrected": None, "compute_cap": "6.1", "processes": []}
+    row.update(overrides)
+    return row
+
+
+def test_gpu_names_and_cuda_verdicts():
+    assert gpu_display_name({"vendor_id": "1002", "name": "Oland GL [FirePro W2100]"}) == ("AMD FirePro W2100", "FirePro W2100")
+    assert gpu_display_name({"vendor_id": "10de", "name": "NVIDIA T400 4GB"}) == ("NVIDIA T400 4GB", "T400 4GB")
+    assert gpu_display_name({"vendor_id": "10de", "device_id": "1fb2", "name": None}) == ("NVIDIA GPU (device 1fb2)", "NVIDIA GPU")
+
+    ok = gpu_summary(_gpu(), {"gpu_cuda_version": "12.2"})
+    assert (ok["status"], ok["cuda"], ok["verdict"], ok["memory_total_gb"], ok["memory_free_gb"]) == \
+        ("cuda", True, "CUDA 12.2 · compute 6.1", 5.0, 4.5)
+    legacy = gpu_summary(_gpu(compute_cap=None), {"gpu_driver_version": "390.157"})  # no CUDA line before 410
+    assert legacy["verdict"] == "CUDA 9.1"
+    assert gpu_summary(_gpu(driver=None, smi_state=None), {})["verdict"] == "No CUDA: NVIDIA driver not installed"
+    assert gpu_summary(_gpu(driver="nouveau", smi_state=None), {})["status"] == "nouveau"
+    assert gpu_summary(_gpu(smi_state="error"), {})["status"] == "not_responding"
+    amd = gpu_summary({"vendor_id": "1002", "name": "Cayman LE GL [FirePro V5900]", "driver": "radeon"}, {})
+    assert (amd["status"], amd["cuda"], amd["verdict"]) == ("display", False, "Graphics only · no CUDA (radeon driver)")
+    assert gpu_summary({"vendor_id": "8086", "name": "UHD 630", "driver": "i915"})["verdict"].startswith("Integrated")
+
+
+def test_hardware_profile_lists_cuda_gpus_first_and_placement_can_require_one():
+    amd = {"slot": "0000:05:00.0", "vendor_id": "1002", "name": "Cayman [FirePro V5900]", "driver": "radeon"}
+    cuda_server = server("gpu", gpus=[amd, _gpu()], gpu_cuda_version="12.2")
+    unbound = server("unbound", gpus=[_gpu(driver=None, smi_state=None, memory_total_mb=None)])
+    display = server("display", gpus=[amd])
+    hw = hardware_profile(cuda_server)
+    assert [g["status"] for g in hw["gpus"]] == ["cuda", "display"] and hw["cuda_gpus"] == 1
+    ranked = rank_placement([display, unbound, cuda_server], NOW, {"gpu": True})
+    assert [r["server_name"] for r in ranked] == ["gpu", "display", "unbound"]
+    by = {r["server_name"]: r for r in ranked}
+    assert by["gpu"]["gpu_free_gb"] == 4.5 and by["gpu"]["best_for"]
+    assert by["display"]["unmet"] == ["no CUDA GPU"]
+    assert by["unbound"]["unmet"] == ["NVIDIA GPU without a working driver"]
+    assert hardware_profile({})["gpus"] == [] and rank_placement([display], NOW)[0]["gpu_free_gb"] is None
+
+
+def test_gpu_attention_items():
+    gpus = [
+        _gpu(slot="0000:01:00.0", smi_state="error", memory_total_mb=None),
+        _gpu(slot="0000:02:00.0", temperature_c=91, ecc_uncorrected=2),
+        _gpu(slot="0000:03:00.0", util_percent=0, memory_used_mb=4800,
+             processes=[{"username": "bob", "used_memory_mb": 4000}, {"username": "bob", "used_memory_mb": 800}]),
+        _gpu(slot="0000:04:00.0", util_percent=0, memory_used_mb=4800, processes=[]),  # display server, no jobs
+        {"slot": "0000:2d:00.0", "vendor_id": "10de", "device_id": "1fb2", "name": None, "driver": None},
+        {"slot": "0000:05:00.0", "vendor_id": "1002", "name": "Cayman [FirePro V5900]", "driver": "radeon"},
+    ]
+    items = build_attention_items([server("a")], {}, {}, THRESHOLDS, NOW, gpus_by_server={"a": gpus})
+    assert _titles(items) == [("critical", "a GPU NVIDIA Quadro P2000 has uncorrectable memory errors"),
+                              ("critical", "a GPU NVIDIA Quadro P2000 is at 91 °C"),
+                              ("critical", "a GPU NVIDIA Quadro P2000 is not responding"),
+                              ("info", "a GPU NVIDIA Quadro P2000 memory is held by idle jobs"),
+                              ("info", "a has an NVIDIA GPU that CUDA cannot use")]
+    held = next(i for i in items if "idle" in i["title"])
+    assert held["detail"].startswith("bob (4.7 GB) holds 94%")
+    unusable = next(i for i in items if "cannot use" in i["title"])
+    assert unusable["detail"].startswith("NVIDIA GPU (device 1fb2): NVIDIA driver not installed.")
