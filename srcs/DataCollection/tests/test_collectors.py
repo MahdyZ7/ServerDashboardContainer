@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE))
 from parsers import (  # noqa: E402
     DISK_NOT_COLLECTED, ParseError, TOP_USERS_COLUMNS, parse_monitoring_data, parse_top_users,
 )
-from rates import NETWORK_COUNTERS, cgroup_rates, disk_rates, network_rates  # noqa: E402
+from rates import LINK_COUNTERS, NETWORK_COUNTERS, cgroup_rates, disk_rates, network_rates, nfs_rates  # noqa: E402
 
 try:
     import backend  # noqa: E402  (needs psycopg2 and dotenv: run inside the collector image)
@@ -273,6 +273,133 @@ class HostMetricsTests(unittest.TestCase):
             parse_monitoring_data("format_version=3\nvirtual_cpus=eight\n")
         with self.assertRaises(ParseError):  # format 2 had 8 fs= columns
             parse_monitoring_data("format_version=2\n")
+
+
+NFS_FIXTURE = HERE / "tests" / "fixtures" / "nfs" / "mountstats"
+
+# nvidia-smi as an old driver answers it: compute_cap is an unknown field (driver < 510),
+# fan and power are [N/A]. $FAIL makes every call fail the way a lost GPU does.
+NVIDIA_SMI_STUB = """#!/bin/bash
+[ -n "$FAIL" ] && { echo "Unable to determine the device handle for GPU0000:3B:00.0: Unknown Error"; exit 15; }
+case "$*" in
+  *compute_cap*) echo 'Field "compute_cap" is not a valid field to query.'; exit 2 ;;
+  *--query-gpu=*)
+    echo "00000000:3B:00.0, Quadro P2000, 5059, 4100, 97, 40, 71, 55.10, 75.00, [N/A], P0, Default"
+    echo "00000000:AF:00.0, Quadro P2000, 5059, 0, 0, 0, 33, [N/A], 75.00, 41, P8, Exclusive_Process" ;;
+  *--query-compute-apps=*)
+    echo "00000000:3B:00.0, $OWNER_PID, 4090, /opt/cad/bin/python3"
+    echo "00000000:3B:00.0, notapid, 1, junk" ;;
+  *) echo "| NVIDIA-SMI 470.256.02   Driver Version: 470.256.02   CUDA Version: 11.4     |" ;;
+esac
+"""
+
+
+class Phase5Tests(unittest.TestCase):
+    """Memory events, file handles, reboot pending, time sync, NFS, NIC link state, GPUs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.live = parse_monitoring_data(run_script("mini_monitering.sh", "--kv"))
+
+    def test_live_memory_and_system_keys(self):
+        m = self.live
+        vmstat = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+        self.assertEqual(m["oom_kills"] is None, "oom_kill" not in vmstat)
+        self.assertLessEqual(m["swap_out_pages"], int(vmstat["pswpout"]))
+        self.assertGreater(m["file_handles_used"], 0)
+        self.assertGreater(m["file_handles_max"], m["file_handles_used"])
+        self.assertIn(m["time_sync"], ("chrony", "ntp", "none"))
+        if m["time_sync"] != "none":
+            self.assertIsNotNone(m["time_synced"])
+        newest = subprocess.run("rpm -q kernel --qf '%{INSTALLTIME} %{VERSION}-%{RELEASE}.%{ARCH}\\n' | sort -n | tail -1",
+                                shell=True, capture_output=True, text=True).stdout.split()
+        if newest:
+            self.assertEqual(m["reboot_required"] and "kernel" in (m["reboot_reason"] or ""),
+                             newest[1] != os.uname().release)
+
+    def test_live_link_state(self):
+        for nic in self.live["network"]:
+            sysfs = Path("/sys/class/net") / nic["interface"]
+            self.assertEqual(nic["operstate"], (sysfs / "operstate").read_text().strip())
+            if nic["operstate"] != "up":
+                self.assertIsNone(nic["speed_mbps"])
+
+    def test_link_state_columns_optional_for_older_scripts(self):
+        old, new = parse_monitoring_data(
+            "format_version=3\nnet=eth0\t1\t2\t3\t4\t5\t6\t7\t8\n"
+            "net=eth1\t1\t2\t3\t4\t5\t6\t7\t8\tup\t100\thalf\t\tbond0\tdown\t3\n")["network"]
+        self.assertEqual((old["operstate"], old["carrier_changes"], old["master"]), (None, None, None))
+        self.assertEqual((new["speed_mbps"], new["duplex"], new["carrier_changes"], new["master"],
+                          new["mii_status"], new["link_failures"]), (100, "half", None, "bond0", "down", 3))
+
+    def test_nfs_mounts_from_mountstats(self):
+        env = dict(os.environ, MOUNTSTATS=str(NFS_FIXTURE), GPU_PCI_DIR="/nonexistent")
+        mounts = parse_monitoring_data(run_script("mini_monitering.sh", "--kv", env=env))["nfs_mounts"]
+        # /mnt/sub shares /lab's superblock (same server, age and counters); nfsd and rootfs are not NFS
+        self.assertEqual([m["mount_point"] for m in mounts], ["/lab share", "/home"])
+        lab, home = mounts
+        self.assertEqual((lab["source"], lab["read_ops"], lab["read_trans"], lab["read_timeouts"], lab["read_bytes"],
+                          lab["read_exec_ms"]), ("nas:/lab", 1000, 1005, 1, 4096000, 2500))
+        self.assertEqual((lab["write_bytes"], lab["getattr_ops"], lab["getattr_exec_ms"]), (819200, 3000, 1200))
+        # statvers 1.0 (RHEL 6) has no per-op error column
+        self.assertEqual((home["read_ops"], home["read_exec_ms"], home["getattr_rtt_ms"]), (7, 15, 3))
+
+    def gpu_run(self, smi_env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            drivers = tmp / "drivers"
+            for drv in ("nvidia", "radeon"):
+                (drivers / drv).mkdir(parents=True)
+            devices = [("0000:3b:00.0", "0x030000", "0x10de", "0x1c30", "nvidia"),
+                       ("0000:af:00.0", "0x030200", "0x10de", "0x1c30", "nvidia"),
+                       ("0000:05:00.0", "0x030000", "0x1002", "0x6707", "radeon"),
+                       ("0000:2d:00.0", "0x030000", "0x10de", "0x1fb2", None),       # no driver installed
+                       ("0000:03:00.0", "0x030000", "0x102b", "0x0536", "mgag200"),  # BMC graphics: skipped
+                       ("0000:00:1f.6", "0x020000", "0x8086", "0x15b8", "e1000e")]   # a NIC: not class 03
+            pci = tmp / "pci"
+            for slot, cls, vendor, device, drv in devices:
+                d = pci / slot
+                d.mkdir(parents=True)
+                for name, value in (("class", cls), ("vendor", vendor), ("device", device)):
+                    (d / name).write_text(value + "\n")
+                if drv:
+                    (d / "driver").symlink_to(drivers / drv if drv in ("nvidia", "radeon") else tmp)
+            stub = tmp / "nvidia-smi"
+            stub.write_text(NVIDIA_SMI_STUB)
+            stub.chmod(0o755)
+            env = dict(os.environ, GPU_PCI_DIR=str(pci), NVIDIA_SMI=str(stub), MOUNTSTATS="/nonexistent", OWNER_PID=str(os.getpid()),
+                       **(smi_env or {}))
+            return parse_monitoring_data(run_script("mini_monitering.sh", "--kv", env=env))
+
+    def test_gpus_with_an_old_nvidia_driver(self):
+        m = self.gpu_run()
+        gpus = {g["slot"]: g for g in m["gpus"]}
+        self.assertEqual(sorted(gpus), ["0000:05:00.0", "0000:2d:00.0", "0000:3b:00.0", "0000:af:00.0"])
+        busy, idle = gpus["0000:3b:00.0"], gpus["0000:af:00.0"]
+        self.assertEqual((busy["name"], busy["driver"], busy["smi_state"], busy["memory_total_mb"], busy["memory_used_mb"],
+                          busy["util_percent"], busy["temperature_c"], busy["power_w"], busy["fan_percent"], busy["pstate"]),
+                         ("Quadro P2000", "nvidia", "ok", 5059, 4100, 97, 71, 55.1, None, "P0"))
+        self.assertIsNone(busy["compute_cap"])  # unknown to this driver: second field list used
+        self.assertEqual((idle["power_w"], idle["fan_percent"], idle["compute_mode"]), (None, 41, "Exclusive_Process"))
+        amd, unbound = gpus["0000:05:00.0"], gpus["0000:2d:00.0"]
+        self.assertEqual((amd["vendor_id"], amd["driver"], amd["smi_state"], amd["memory_total_mb"]), ("1002", "radeon", None, None))
+        self.assertEqual((unbound["vendor_id"], unbound["device_id"], unbound["driver"]), ("10de", "1fb2", None))
+        procs = m["gpu_processes"]
+        self.assertEqual(len(procs), 1)  # the line without a numeric pid is dropped
+        self.assertEqual((procs[0]["slot"], procs[0]["used_memory_mb"], procs[0]["process"], procs[0]["username"]),
+                         ("0000:3b:00.0", 4090, "python3", Path("/proc/self").owner()))
+        # Inventory: driver version needs the real kernel module, CUDA comes from the header
+        self.assertIsNone(m["gpu_driver_version"])
+
+    def test_gpu_lost_reports_error_without_figures(self):
+        m = self.gpu_run({"FAIL": "1"})
+        busy = next(g for g in m["gpus"] if g["slot"] == "0000:3b:00.0")
+        self.assertEqual((busy["smi_state"], busy["memory_total_mb"]), ("error", None))
+        self.assertEqual(m["gpu_processes"], [])
+
+    def test_gpu_records_from_older_parsers_view(self):
+        rec = parse_monitoring_data("format_version=3\ngpu=0000:01:00.0\t10de\t1b80\t\tnouveau" + "\t" * 13 + "\n")["gpus"][0]
+        self.assertEqual((rec["name"], rec["driver"], rec["smi_state"], rec["memory_total_mb"]), (None, "nouveau", None, None))
 
 
 SMART_FIXTURES = HERE / "tests" / "fixtures" / "smartctl"
@@ -540,15 +667,45 @@ class BackendTests(unittest.TestCase):
         self.assertIsNone(self.store(reset=True)["rx_bps"])
 
     def test_hardware_counter_growth(self):
-        previous = ("boot-1", 5, 100, 900.0)
-        cur = {"ecc_corrected": 7, "cpu_throttle_events": 100}
-        self.assertEqual(backend.hardware_deltas(previous, cur, rebooted=False),
-                         {"ecc_corrected_delta": 2, "cpu_throttle_delta": 0})
-        self.assertEqual(backend.hardware_deltas(previous, cur, rebooted=True),
-                         {"ecc_corrected_delta": None, "cpu_throttle_delta": None})
-        # No EDAC driver: unknown, while the throttle delta still works
-        self.assertEqual(backend.hardware_deltas(("b", None, 90, 900.0), {"ecc_corrected": None, "cpu_throttle_events": 95}, False),
-                         {"ecc_corrected_delta": None, "cpu_throttle_delta": 5})
+        previous = {"ecc_corrected": 5, "cpu_throttle_events": 100, "oom_kills": 2, "swap_in_pages": 0,
+                    "swap_out_pages": 900, "major_faults": 10, "seconds_ago": 900.0}
+        cur = {"ecc_corrected": 7, "cpu_throttle_events": 100, "oom_kills": 3, "swap_in_pages": 450,
+               "swap_out_pages": 900, "major_faults": 10}
+        self.assertEqual(backend.run_counter_deltas(previous, cur, rebooted=False),
+                         {"ecc_corrected_delta": 2, "cpu_throttle_delta": 0, "oom_kills_delta": 1,
+                          "swap_in_pps": 0.5, "swap_out_pps": 0.0, "major_faults_ps": 0.0})
+        self.assertEqual(set(backend.run_counter_deltas(previous, cur, rebooted=True).values()), {None})
+        # No EDAC driver / no oom_kill counter: unknown, while the others still work
+        old_kernel = dict(cur, ecc_corrected=None, oom_kills=None)
+        deltas = backend.run_counter_deltas(dict(previous, ecc_corrected=None, oom_kills=None), old_kernel, False)
+        self.assertEqual((deltas["ecc_corrected_delta"], deltas["oom_kills_delta"], deltas["cpu_throttle_delta"]),
+                         (None, None, 0))
+        self.assertEqual(set(backend.run_counter_deltas(None, cur, False).values()), {None})
+
+    def test_oom_time_corrected_for_clock_skew(self):
+        self.assertEqual(backend.server_time(1_000_100, 100), datetime.fromtimestamp(1_000_000))
+        self.assertIsNone(backend.server_time(None, 5))
+
+    def test_link_state_stored_with_flap_counts(self):
+        previous = [("eth0", 1000, 1000, 0, 0, 0, 0, 0, 0, 4, None, 100.0)]
+        cursor = FakeCursor(previous)
+        nic = dict(self.NIC, operstate="up", speed_mbps=1000, duplex="full", carrier_changes=8, master=None,
+                   mii_status=None, link_failures=None)
+        backend.store_counter_rows(cursor, "a", "server_network", "interface", backend.NETWORK_LABELS,
+                                   NETWORK_COUNTERS + LINK_COUNTERS, network_rates, [nic])
+        row = cursor.inserts[0]
+        self.assertEqual((row["rx_bps"], row["carrier_changes_delta"], row["link_failures_delta"], row["speed_mbps"]),
+                         (10, 4, None, 1000))
+
+    def test_gpus_and_processes_stored(self):
+        cursor = unittest.mock.MagicMock()
+        gpu = dict.fromkeys(backend.GPU_COLUMNS)
+        gpu.update(slot="0000:3b:00.0", vendor_id="10de", driver="nvidia")
+        proc = {"slot": "0000:3b:00.0", "pid": 7, "username": "alice", "used_memory_mb": 10, "process": "python"}
+        backend.store_gpus(cursor, "a", {"gpus": [gpu], "gpu_processes": [proc]})
+        tables = [call[0][0].split()[2] for call in cursor.execute.call_args_list]
+        self.assertEqual(tables, ["server_gpus", "server_gpu_processes"])
+        self.assertEqual(cursor.execute.call_args_list[1][0][1]["username"], "alice")
 
     def test_disk_io_error_growth(self):
         cursor = FakeCursor([("sda", 1000, 900.0)])
@@ -648,6 +805,27 @@ class RateTests(unittest.TestCase):
         self.assertIsNone(cgroup_rates(prev, dict(cur, cg_id=8), 900.0)["cpu_avg"])  # new slice
         self.assertIsNone(cgroup_rates(prev, dict(cur, cg_cpu_usec=5), 900.0)["cpu_avg"])  # went backwards
         self.assertIsNone(cgroup_rates(None, cur, None)["cpu_avg"])
+
+    NFS = dict(read_ops=1000, read_trans=1000, read_timeouts=0, read_bytes=0, read_rtt_ms=0, read_exec_ms=0,
+               write_ops=0, write_trans=0, write_timeouts=0, write_bytes=0, write_rtt_ms=0, write_exec_ms=0,
+               getattr_ops=0, getattr_trans=0, getattr_timeouts=0, getattr_rtt_ms=0, getattr_exec_ms=0)
+
+    def test_nfs_latency_throughput_and_retransmits(self):
+        cur = dict(self.NFS, read_ops=1100, read_trans=1104, read_bytes=900_000, read_rtt_ms=500, read_exec_ms=2000,
+                   write_ops=5, write_trans=5, write_bytes=9000, write_exec_ms=5000,
+                   getattr_ops=20, getattr_trans=20, getattr_timeouts=1, getattr_rtt_ms=100, getattr_exec_ms=200)
+        r = nfs_rates(self.NFS, cur, 100.0)
+        self.assertEqual((r["ops_per_sec"], r["read_bps"], r["write_bps"]), (1.25, 9000, 90))
+        self.assertEqual((r["read_ms"], r["getattr_ms"]), (20.0, 10.0))
+        self.assertIsNone(r["write_ms"])  # five writes are too few to judge
+        self.assertEqual((r["rtt_ms"], r["retrans_delta"], r["timeouts_delta"], r["ops_delta"]), (4.8, 4, 1, 125))
+        self.assertIsNone(nfs_rates(cur, self.NFS, 100.0)["read_ms"])  # remounted: counters restarted
+
+    def test_link_flaps_without_carrier_counter(self):
+        prev = dict(rx_bytes=0, tx_bytes=0, rx_packets=0, tx_packets=0, rx_errors=0, tx_errors=0,
+                    rx_dropped=0, tx_dropped=0, carrier_changes=None, link_failures=2)
+        r = network_rates(prev, dict(prev, rx_bytes=900, link_failures=3), 900.0)
+        self.assertEqual((r["rx_bps"], r["carrier_changes_delta"], r["link_failures_delta"]), (1, None, 1))
 
     def test_network_errors_are_interval_counts(self):
         prev = dict(rx_bytes=0, tx_bytes=0, rx_packets=0, tx_packets=0, rx_errors=5,

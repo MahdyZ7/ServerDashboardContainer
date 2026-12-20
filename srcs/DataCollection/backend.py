@@ -12,7 +12,8 @@ from dotenv import load_dotenv
 import time
 from datetime import datetime
 from parsers import DISK_NOT_COLLECTED, INVENTORY_KEYS, ParseError, parse_monitoring_data, parse_top_users
-from rates import DISK_COUNTERS, NETWORK_COUNTERS, cgroup_rates, counter_deltas, disk_rates, network_rates
+from rates import (DISK_COUNTERS, LINK_COUNTERS, NETWORK_COUNTERS, NFS_COUNTERS, cgroup_rates, counter_deltas,
+                   disk_rates, network_rates, nfs_rates)
 from license_parser import match_server, parse_license_report
 
 RED = "\033[0;31m"
@@ -39,7 +40,7 @@ RETENTION_TABLES = ["server_metrics", "top_users", "top_users_history",
                     "license_snapshots", "license_usage_history", "license_checkouts",
                     "server_services", "server_sessions", "server_mount_checks",
                     "server_md_arrays", "server_disk_state", "server_fs_errors", "server_temperatures",
-                    "server_disk_health"]
+                    "server_disk_health", "server_nfs", "server_gpus", "server_gpu_processes"]
 # Services whose state is checked on every server (space separated)
 MONITORED_SERVICES: str = os.getenv("MONITORED_SERVICES", "sshd crond")
 # Filesystems that must be mounted on every server, by mount point or export name
@@ -177,6 +178,15 @@ def init_db():
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS ecc_corrected_delta BIGINT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS cpu_throttle_delta BIGINT",
         "ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS smart_cache_age_seconds INT",
+        # Memory events: /proc/vmstat counters since boot and their growth / rate since the
+        # previous run, plus the latest OOM kill in the kernel log
+        *(f"ALTER TABLE server_metrics ADD COLUMN IF NOT EXISTS {column}" for column in (
+            "oom_kills BIGINT", "oom_kills_delta BIGINT", "swap_in_pages BIGINT", "swap_out_pages BIGINT",
+            "major_faults BIGINT", "swap_in_pps NUMERIC(12,2)", "swap_out_pps NUMERIC(12,2)",
+            "major_faults_ps NUMERIC(12,2)", "oom_last_at TIMESTAMP", "oom_last_process VARCHAR(255)",
+            "oom_last_user VARCHAR(255)", "file_handles_used BIGINT", "file_handles_max BIGINT",
+            "reboot_required BOOLEAN", "reboot_reason TEXT", "time_sync VARCHAR(16)", "time_synced BOOLEAN",
+            "time_offset_ms NUMERIC(14,3)")),
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS state VARCHAR(16)",
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS read_only BOOLEAN",
         "ALTER TABLE top_users ADD COLUMN IF NOT EXISTS io_read_bytes BIGINT DEFAULT 0",
@@ -431,6 +441,73 @@ def init_db():
             "mem_speed_mts INT", "mem_rated_mts INT", "mem_ecc VARCHAR(32)", "mem_ecc_dimms BOOLEAN",
             "dimms_populated INT", "dimm_slots INT")),
         "ALTER TABLE server_filesystems ADD COLUMN IF NOT EXISTS media VARCHAR(16)",
+        # NIC link state; carrier_changes / link_failures are since boot, *_delta since the previous run
+        *(f"ALTER TABLE server_network ADD COLUMN IF NOT EXISTS {column}" for column in (
+            "operstate VARCHAR(16)", "speed_mbps INT", "duplex VARCHAR(8)", "carrier_changes BIGINT",
+            "master VARCHAR(64)", "mii_status VARCHAR(16)", "link_failures BIGINT",
+            "carrier_changes_delta BIGINT", "link_failures_delta BIGINT")),
+        "ALTER TABLE server_inventory ADD COLUMN IF NOT EXISTS gpu_driver_version VARCHAR(32)",
+        "ALTER TABLE server_inventory ADD COLUMN IF NOT EXISTS gpu_cuda_version VARCHAR(16)",
+        # NFS client counters per mount (rates.nfs_rates documents the averages)
+        f"""
+		CREATE TABLE IF NOT EXISTS server_nfs (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			mount_point TEXT,
+			source TEXT,
+			{", ".join(f"{c} BIGINT" for c in NFS_COUNTERS)},
+			ops_per_sec NUMERIC(14,2),
+			read_bps BIGINT,
+			write_bps BIGINT,
+			read_ms NUMERIC(12,2),
+			write_ms NUMERIC(12,2),
+			getattr_ms NUMERIC(12,2),
+			rtt_ms NUMERIC(12,2),
+			retrans_delta BIGINT,
+			timeouts_delta BIGINT,
+			ops_delta BIGINT
+		)""",
+        "CREATE INDEX IF NOT EXISTS idx_server_nfs_mount_time ON server_nfs (server_name, mount_point, timestamp)",
+        # Display and compute devices per run; live figures only for NVIDIA GPUs on the
+        # nvidia driver (smi_state ok). Processes are the compute apps nvidia-smi lists.
+        """
+		CREATE TABLE IF NOT EXISTS server_gpus (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			slot VARCHAR(16),
+			vendor_id VARCHAR(4),
+			device_id VARCHAR(4),
+			name VARCHAR(255),
+			driver VARCHAR(32),
+			memory_total_mb INT,
+			memory_used_mb INT,
+			util_percent SMALLINT,
+			mem_util_percent SMALLINT,
+			temperature_c SMALLINT,
+			power_w NUMERIC(8,2),
+			power_limit_w NUMERIC(8,2),
+			fan_percent SMALLINT,
+			pstate VARCHAR(4),
+			compute_mode VARCHAR(32),
+			ecc_uncorrected BIGINT,
+			compute_cap VARCHAR(8),
+			smi_state VARCHAR(16)
+		)""",
+        "CREATE INDEX IF NOT EXISTS idx_server_gpus_server_time ON server_gpus (server_name, timestamp)",
+        """
+		CREATE TABLE IF NOT EXISTS server_gpu_processes (
+			id BIGSERIAL PRIMARY KEY,
+			timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			server_name VARCHAR(255),
+			slot VARCHAR(16),
+			pid INT,
+			username VARCHAR(255),
+			used_memory_mb INT,
+			process VARCHAR(255)
+		)""",
+        "CREATE INDEX IF NOT EXISTS idx_server_gpu_processes_server_time ON server_gpu_processes (server_name, timestamp)",
     ]
 
     # License pools are queried once (not per compute server). A failed query
@@ -805,7 +882,10 @@ def store_metrics(metrics: Dict):
 		psi_memory_full_avg60, psi_io_some_avg60, psi_io_full_avg60,
 		boot_id, uptime_seconds, script_seconds, clock_skew_seconds,
 		ecc_corrected, ecc_uncorrected, cpu_throttle_events, ecc_corrected_delta, cpu_throttle_delta,
-		smart_cache_age_seconds
+		smart_cache_age_seconds,
+		oom_kills, oom_kills_delta, swap_in_pages, swap_out_pages, major_faults, swap_in_pps, swap_out_pps,
+		major_faults_ps, oom_last_at, oom_last_process, oom_last_user, file_handles_used, file_handles_max,
+		reboot_required, reboot_reason, time_sync, time_synced, time_offset_ms
 	) VALUES (
 		%(server_name)s, %(virtual_cpus)s,
 		%(ram_used)s, %(ram_total)s, %(ram_percentage)s, %(disk_used)s, %(disk_total)s,
@@ -818,7 +898,11 @@ def store_metrics(metrics: Dict):
 		%(psi_memory_full_avg60)s, %(psi_io_some_avg60)s, %(psi_io_full_avg60)s,
 		%(boot_id)s, %(uptime_seconds)s, %(script_seconds)s, %(clock_skew_seconds)s,
 		%(ecc_corrected)s, %(ecc_uncorrected)s, %(cpu_throttle_events)s, %(ecc_corrected_delta)s, %(cpu_throttle_delta)s,
-		%(smart_cache_age_seconds)s
+		%(smart_cache_age_seconds)s,
+		%(oom_kills)s, %(oom_kills_delta)s, %(swap_in_pages)s, %(swap_out_pages)s, %(major_faults)s,
+		%(swap_in_pps)s, %(swap_out_pps)s, %(major_faults_ps)s, %(oom_last_time)s, %(oom_last_process)s,
+		%(oom_last_user)s, %(file_handles_used)s, %(file_handles_max)s, %(reboot_required)s, %(reboot_reason)s,
+		%(time_sync)s, %(time_synced)s, %(time_offset_ms)s
 	)
 	"""
 
@@ -826,14 +910,15 @@ def store_metrics(metrics: Dict):
         with psycopg2.connect(**DB_CONFIG) as conn:
             with conn.cursor() as cursor:
                 # Counters from a different boot are not comparable: no rates this run
-                cursor.execute("""
-					SELECT boot_id, ecc_corrected, cpu_throttle_events,
-						EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - timestamp))
+                cursor.execute(f"""
+					SELECT boot_id, {", ".join(RUN_COUNTERS)}, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - timestamp))
 					FROM server_metrics WHERE server_name = %s ORDER BY timestamp DESC LIMIT 1
 				""", (metrics["server_name"],))
                 row = cursor.fetchone()
                 rebooted = bool(row and row[0] and metrics.get("boot_id") and row[0] != metrics["boot_id"])
-                metrics.update(hardware_deltas(row, metrics, rebooted))
+                previous = None if not row else dict(zip(RUN_COUNTERS, row[1:-1]), seconds_ago=float(row[-1]))
+                metrics.update(run_counter_deltas(previous, metrics, rebooted))
+                metrics["oom_last_time"] = server_time(metrics.get("oom_last_at"), metrics.get("clock_skew_seconds"))
                 cursor.execute(insert_query, metrics)
                 store_inventory(cursor, metrics["server_name"], metrics)
                 store_filesystems(cursor, metrics["server_name"], metrics.get("filesystems", []))
@@ -853,8 +938,12 @@ def store_metrics(metrics: Dict):
                                    ["name"], DISK_COUNTERS, disk_rates, metrics.get("block_devices", []),
                                    reset=rebooted)
                 store_counter_rows(cursor, metrics["server_name"], "server_network", "interface",
-                                   [], NETWORK_COUNTERS, network_rates, metrics.get("network", []),
+                                   NETWORK_LABELS, NETWORK_COUNTERS + LINK_COUNTERS, network_rates,
+                                   metrics.get("network", []), reset=rebooted)
+                store_counter_rows(cursor, metrics["server_name"], "server_nfs", "mount_point",
+                                   ["source"], NFS_COUNTERS, nfs_rates, metrics.get("nfs_mounts", []),
                                    reset=rebooted)
+                store_gpus(cursor, metrics["server_name"], metrics)
                 store_hardware(cursor, metrics["server_name"], metrics, reset=rebooted)
                 conn.commit()
         logger.info(
@@ -904,21 +993,58 @@ def store_filesystems(cursor, server_name: str, filesystems: List[Dict]):
 		""", dict(fs, server_name=server_name))
 
 
-def hardware_deltas(previous_row, metrics: Dict, rebooted: bool) -> Dict:
-    """Growth of the since-boot ECC and throttle counters since the previous run.
+# Since-boot counters on server_metrics -> (column for the change since the previous
+# run, "delta" = growth or "rate" = average per second)
+RUN_COUNTERS = {
+    "ecc_corrected": ("ecc_corrected_delta", "delta"),
+    "cpu_throttle_events": ("cpu_throttle_delta", "delta"),
+    "oom_kills": ("oom_kills_delta", "delta"),
+    "swap_in_pages": ("swap_in_pps", "rate"),
+    "swap_out_pages": ("swap_out_pps", "rate"),
+    "major_faults": ("major_faults_ps", "rate"),
+}
+NETWORK_LABELS = ["operstate", "speed_mbps", "duplex", "master", "mii_status"]
 
-    previous_row: (boot_id, ecc_corrected, cpu_throttle_events, seconds ago) or None.
-    Deltas are None after a reboot, on the first run or after a long gap.
+
+def run_counter_deltas(previous: Optional[Dict], metrics: Dict, rebooted: bool) -> Dict:
+    """Growth (or per-second rate) of the RUN_COUNTERS since the previous run.
+
+    previous: the previous run's counters plus seconds_ago, or None. Each is None after
+    a reboot, on the first run, after a long gap or when either reading is unknown.
     """
-    prev = None if rebooted or not previous_row else {
-        "ecc_corrected": previous_row[1], "cpu_throttle_events": previous_row[2]}
-    elapsed = float(previous_row[3]) if previous_row else None
-    deltas = {}
-    for counter, delta in (("ecc_corrected", "ecc_corrected_delta"),
-                           ("cpu_throttle_events", "cpu_throttle_delta")):
+    prev = None if rebooted else previous
+    elapsed = previous["seconds_ago"] if previous else None
+    result = {}
+    for counter, (column, kind) in RUN_COUNTERS.items():
         d = counter_deltas(prev, metrics, elapsed, [counter])
-        deltas[delta] = d[counter] if d else None
-    return deltas
+        if d is None:
+            result[column] = None
+        else:
+            result[column] = d[counter] if kind == "delta" else round(d[counter] / elapsed, 2)
+    return result
+
+
+def server_time(epoch: Optional[int], skew: Optional[int]) -> Optional[datetime]:
+    """An epoch read from the server's clock, as the collector's local time."""
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch - (skew or 0))
+
+
+GPU_COLUMNS = ["slot", "vendor_id", "device_id", "name", "driver", "memory_total_mb", "memory_used_mb",
+               "util_percent", "mem_util_percent", "temperature_c", "power_w", "power_limit_w",
+               "fan_percent", "pstate", "compute_mode", "ecc_uncorrected", "compute_cap", "smi_state"]
+GPU_PROCESS_COLUMNS = ["slot", "pid", "username", "used_memory_mb", "process"]
+
+
+def store_gpus(cursor, server_name: str, metrics: Dict):
+    """Append this run's GPUs and the compute processes on them."""
+    for table, columns, rows in (("server_gpus", GPU_COLUMNS, metrics.get("gpus", [])),
+                                 ("server_gpu_processes", GPU_PROCESS_COLUMNS, metrics.get("gpu_processes", []))):
+        for row in rows:
+            cursor.execute(f"INSERT INTO {table} (server_name, {', '.join(columns)}) "
+                           f"VALUES (%(server_name)s, {', '.join(f'%({c})s' for c in columns)})",
+                           dict(row, server_name=server_name))
 
 
 def ioerr_growth(prev: Optional[Dict], cur: Dict, elapsed: Optional[float]) -> Dict:

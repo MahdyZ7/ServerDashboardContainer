@@ -1,19 +1,19 @@
 # Server Dashboard Container
 
-Status dashboard for the KSRC research servers: which machine has room for a job, who is on
-it (SSH and VNC), whether the lab share is mounted, what needs an administrator, and the state
-of the Cadence and Synopsys license pools. Built to the Khalifa University 2020 brand
-guidelines (`DesginGuideLine/KU_Guidelines_2020_V7.pdf`).
+Status dashboard for a group of shared Linux compute servers: which machine has room for a
+job, who is on it (SSH and VNC), whether the shared filesystems are mounted, what needs an
+administrator, and the state of the Cadence and Synopsys license pools.
 
-Live at `http://ksrc7.kunet.ae/`; each server has a page at `/server/<name>`.
+The dashboard runs on port 80 of the host that runs this stack; each server has a page at
+`/server/<name>`.
 
 ## How it works
 
 ```text
-Monitored servers (RHEL 6–9)            KSRC7 (this stack, Docker Compose)
+Monitored servers (RHEL 6–9)            Monitoring host (this stack, Docker Compose)
   mini_monitering.sh  ◄── SSH ──┐   ┌──────────────────────────────────────────┐
   TopUsers.sh         ◄── SSH ──┤   │ DataCollection  cron: metrics every 15 min,│
-  LicenseUsage.sh (KSRC7) ◄─────┘   │   licenses every 5 min, disk scan nightly  │
+  LicenseUsage.sh (EDA host) ◄──┘   │   licenses every 5 min, disk scan nightly  │
                                     │        │ parsed rows                       │
                                     │        ▼                                   │
                                     │ postgres (server_db)                       │
@@ -37,7 +37,7 @@ Monitored servers (RHEL 6–9)            KSRC7 (this stack, Docker Compose)
 | Server Details | Per-server specification sheets; mounts, disks, network and services per machine |
 | User Activity | Per-account CPU, memory, disk, I/O and licenses held; history per user |
 | Performance Analytics, Network Monitor | Historical charts and network figures |
-| Server page (`/server/<name>`) | Free CPU and memory, lab share, VNC desktops, SSH logins, top users |
+| Server page (`/server/<name>`) | Free CPU and memory, required mounts, VNC desktops, SSH logins, top users |
 
 ## Setup
 
@@ -47,13 +47,13 @@ Create `.env` in the repository root (never committed):
 POSTGRES_PASSWORD=...
 SECRET_KEY=...
 
-SERVER1_NAME=KSRC1
-SERVER1_HOST=ksrc1.kunet.ae
-SERVER1_IP=10.10.19.73
+SERVER1_NAME=node1
+SERVER1_HOST=node1.example.com
+SERVER1_IP=192.0.2.11
 SERVER1_USERNAME=monitoring
-SERVER1_KEY_FILE=/keys/ksrc1_monitoring    # or SERVER1_PASSWORD=...
+SERVER1_KEY_FILE=/keys/node1_monitoring    # or SERVER1_PASSWORD=...
 
-LICENSE_QUERY_SERVER=KSRC7                 # optional: EDA license collection
+LICENSE_QUERY_SERVER=node1                 # optional: EDA license collection
 ```
 
 All variables, including `REQUIRED_MOUNTS`, `MONITORED_SERVICES` and the license settings, are

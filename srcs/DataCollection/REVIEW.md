@@ -478,6 +478,74 @@ every disk, NVMe included (KSRC6). smartmontools: 5.43 on KSRC1/2 (RHEL 6),
 | 5.4 | `file-nr`, reboot pending, time-sync offset as scalar keys. |
 | 5.5 | GPU records when `nvidia-smi` exists. |
 
+**Status 2026-12-10: 5.1–5.5 implemented and live; dashboard updated.**
+
+- 5.1: `oom_kills`, `swap_in_pages`, `swap_out_pages`, `major_faults` from
+  `/proc/vmstat`, with per-second rates and `oom_kills_delta` (`RUN_COUNTERS` /
+  `run_counter_deltas` in `backend.py`, which replaced `hardware_deltas`). The
+  last "Killed process" line in `dmesg` gives `oom_last_at` / `_process` /
+  `_user`. Kernels before 4.13 (RHEL 6 and 7) have no `oom_kill` counter, so
+  `oom_kills` is NULL there and the insight falls back to the dmesg line. Swap
+  insight: thrashing (≥ 256 pages/s) is a warning. Swap ≥ 50 % used with no
+  paging is only info. If the rate is unknown, the old rule applies.
+- 5.2: `nfs=` records (READ / WRITE / GETATTR ops, transmissions, timeouts,
+  bytes, RTT and execute ms) go into `server_nfs`. Mounts of one superblock
+  are deduplicated by server + age + counters. `rates.nfs_rates` gives calls/s,
+  throughput, wait per call (none under 10 calls) and resent calls. The insights
+  group one export across servers ("on every server" points at the NFS server;
+  "fine on …" points at the client's network).
+- 5.3: `net=` gains `operstate speed duplex carrier_changes master mii_status
+  link_failures`. These are optional trailing columns, so old output still
+  parses. Flaps are deltas per run. Insights cover a bond member down, a link
+  dropping, a link under 1 Gb/s and half duplex. A spare port with no cable is
+  not flagged. RHEL 6 has no `carrier_changes`.
+- 5.4: `file_handles_used/max` (RHEL 9 reports LONG_MAX, meaning no limit),
+  `reboot_required` / `reboot_reason` and `time_sync` / `time_synced` /
+  `time_offset_ms`.
+  - Reboot pending: the newest installed kernel differs from the running one,
+    or glibc / systemd was updated since boot. Each rpm call runs under
+    `timeout -s KILL 10`.
+  - Time sync reads chrony (`chronyc -n tracking`) or else `ntpq -pn`.
+  - Time-sync problems fold into the clock-skew item.
+- 5.5: every display / 3D PCI device is recorded, not only NVIDIA ones, so the
+  dashboard can say what a server *cannot* do. BMC / virtual adapters (ASPEED,
+  Matrox, VMware, QEMU, …) are skipped.
+  - `nvidia-smi` is queried only when a device is bound to the nvidia driver.
+    Field lists fall back for old drivers (no `compute_cap` / ECC). Compute
+    processes are recorded in `server_gpu_processes`, with the owner taken
+    from `/proc/<pid>`.
+  - `smi_state` is ok / error / missing. A failed query on a card the driver
+    holds means the GPU is lost.
+  - Driver and CUDA versions are inventory. For drivers older than 410,
+    `utils/insights.CUDA_BY_DRIVER` supplies the CUDA version.
+  - `gpu_summary()` gives each card a status (cuda, cuda_unmonitored,
+    not_responding, no_driver, nouveau, other_driver, display) and a one-line
+    verdict. Placement takes `?gpu=1` (the "CUDA GPU" fleet filter).
+  - RHEL 6 bash 4.1 cannot parse a `case` inside `$( )`, so the device scan is
+    a function (`gpu_devices`).
+- Fleet on 2026-12-10:
+  - No server has a GPU that CUDA can use.
+  - KSRC1–4 have an AMD FirePro V5900 and KSRC7 an AMD FirePro W2100, all
+    graphics-only on radeon.
+  - KSRC6 has an NVIDIA card (10de:1fb2, Turing; the RHEL 7 `pci.ids` does
+    not name it, and newer lists call it a Quadro T400) with **no driver
+    bound**. It is reported as an info item until the NVIDIA driver is
+    installed.
+  - KSRC7 needs a reboot for kernel 5.14.0-741.32.1.
+  - KSRC2 has swapped about 200k pages since boot.
+  - RHEL 6 hosts use ntpd and the others use chrony; all are within 11 ms.
+- Dashboard:
+  - Fleet: a GPU line under the server name (CUDA GPUs, or "NVIDIA GPU · no
+    driver"). Graphics-only cards add nothing there.
+  - Job needs: a "CUDA GPU" filter.
+  - Spec sheet: a GPU / Graphics row per card.
+  - Machine detail: memory events, open files, clock and pending-reboot lines;
+    a GPU table with live columns only when a card reports figures; an NFS
+    table, shown only when a server has NFS mounts; link state under each
+    interface.
+  - Server page: a GPU sentence in the lede, and a "GPU memory free" figure
+    per CUDA GPU.
+
 ## Phase 6 — Disk usage scans (M4)
 
 Group `fs=` sources across servers; scan each shared export once from one

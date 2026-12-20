@@ -18,8 +18,8 @@ import requests
 from flask_config import Config, KU_COLORS, DASHBOARD_CONFIG, FONTS, PERFORMANCE_THRESHOLDS
 from blueprints.dashboard import dashboard_bp
 from utils.insights import (SEVERITY_ORDER, STALE_AFTER_MINUTES, build_attention_items,
-                            build_license_items, format_held, hardware_profile, license_validity,
-                            rank_placement)
+                            build_license_items, format_held, gpu_summary, hardware_profile,
+                            license_validity, rank_placement)
 from utils.server_page import (build_capacity, build_fleet, build_sessions, configured_servers,
                                resolve_server, server_status, top_accounts)
 
@@ -57,12 +57,12 @@ INVENTORY_COLUMNS = ("architecture", "operating_system", "physical_cpus", "cpu_v
                      "cpu_base_mhz", "cpu_max_mhz", "l3_cache_kb", "isa_level", "cpu_extensions",
                      "virtual_machine", "kernel_release", "glibc_version", "nofile_soft", "nofile_hard",
                      "nproc_soft", "edac_loaded", "mem_type", "mem_speed_mts", "mem_rated_mts", "mem_ecc",
-                     "mem_ecc_dimms", "dimms_populated", "dimm_slots")
+                     "mem_ecc_dimms", "dimms_populated", "dimm_slots", "gpu_driver_version", "gpu_cuda_version")
 
 
 def placement_requirements(args) -> dict:
-    """Job requirements from query parameters: min_isa (1-4), ecc (1/true),
-    min_free_ram_gb. Anything missing or malformed is no requirement."""
+    """Job requirements from query parameters: min_isa (1-4), ecc (1/true), gpu (1/true:
+    an NVIDIA GPU CUDA can use), min_free_ram_gb. Anything missing or malformed is no requirement."""
     req = {}
     try:
         isa = int(args.get("min_isa", 0))
@@ -72,6 +72,8 @@ def placement_requirements(args) -> dict:
         pass
     if args.get("ecc", "").lower() in ("1", "true", "yes"):
         req["ecc"] = True
+    if args.get("gpu", "").lower() in ("1", "true", "yes"):
+        req["gpu"] = True
     try:
         ram = float(args.get("min_free_ram_gb", 0))
         if 0 < ram < 1e6:
@@ -597,9 +599,13 @@ def create_app(config_class=Config):
         """Fill the INVENTORY_COLUMNS (OS, CPU model, ISA level, memory modules, ...)
         from server_inventory. The collector stores them there once (daily and after
         a reboot) instead of in every server_metrics row; older rows still carry their
-        own values. Columns the collector has not added yet are skipped."""
+        own values. Columns the collector has not added yet are skipped. Also attaches
+        each server's GPUs from its latest run as `gpus` (hardware_profile reads them)."""
         if not rows:
             return rows
+        gpus = _group_by_server(_gpu_rows(cursor))
+        for row in rows:
+            row["gpus"] = gpus.get(row["server_name"], [])
         cursor.execute("SELECT to_regclass('server_inventory')")
         if cursor.fetchone()[0] is None:
             return rows
@@ -617,7 +623,8 @@ def create_app(config_class=Config):
     DETAIL_TABLES = {"filesystems": "server_filesystems", "disk-io": "server_disk_io",
                      "network": "server_network", "services": "server_services",
                      "raid": "server_md_arrays", "disks": "server_disk_state",
-                     "fs-errors": "server_fs_errors", "temperatures": "server_temperatures"}
+                     "fs-errors": "server_fs_errors", "temperatures": "server_temperatures",
+                     "nfs": "server_nfs"}
 
     def _latest_detail_rows(cursor, table, server_name=None):
         # Newer tables exist only once the collector has run its schema setup
@@ -657,6 +664,22 @@ def create_app(config_class=Config):
               ON o.server_name = l.server_name AND o.disk_key = COALESCE(l.serial, l.device)
             ORDER BY l.server_name, l.device
         """, (server_name, server_name) if server_name else None)
+
+    def _gpu_rows(cursor, server_name=None):
+        """GPUs from each server's latest run, each with the compute `processes` on it
+        (same run, matched by PCI slot). JSON-ready."""
+        gpus = [_jsonable(g) for g in _latest_detail_rows(cursor, "server_gpus", server_name)]
+        if not gpus:
+            return []
+        procs = {}
+        for p in _latest_detail_rows(cursor, "server_gpu_processes", server_name):
+            if any(g["server_name"] == p["server_name"] and g["timestamp"] == p["timestamp"].isoformat() for g in gpus):
+                procs.setdefault((p["server_name"], p["slot"]), []).append(
+                    {k: p[k] for k in ("pid", "username", "used_memory_mb", "process")})
+        for g in gpus:
+            g["processes"] = sorted(procs.get((g["server_name"], g["slot"]), []),
+                                    key=lambda p: -(p["used_memory_mb"] or 0))
+        return gpus
 
     def _group_by_server(rows):
         grouped = {}
@@ -756,6 +779,8 @@ def create_app(config_class=Config):
                 fs_errors_by_server=details["fs-errors"],
                 temperatures_by_server=details["temperatures"],
                 disk_health_by_server=_group_by_server(_disk_health_rows(cursor)),
+                nfs_by_server=details["nfs"],
+                gpus_by_server={s["server_name"]: s["gpus"] for s in servers},
                 collection_errors=_collection_errors(cursor),
             ) + build_license_items(*_current_licenses(cursor), now,
                                     validity=_license_validity(cursor, now.date()))
@@ -879,20 +904,26 @@ def create_app(config_class=Config):
             if conn:
                 conn.close()
 
-    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures, 'disk-health'):detail>", methods=["GET"])
+    @app.route("/api/servers/<server_name>/<any(filesystems, 'disk-io', network, services, raid, disks, 'fs-errors', temperatures, 'disk-health', nfs, gpus):detail>", methods=["GET"])
     def get_server_detail(server_name, detail):
-        """Latest per-mount, per-device, per-interface, per-service or hardware-health
-        (RAID, disk state, ext4 errors, temperatures, SMART) rows for one server.
+        """Latest per-mount, per-device, per-interface, per-service, NFS, GPU or
+        hardware-health (RAID, disk state, ext4 errors, temperatures, SMART) rows for one server.
 
-        Disk I/O and network rates are averages since the previous collection run.
+        Disk I/O, network and NFS rates are averages since the previous collection run.
+        GPU rows carry their compute `processes` and a `summary` (gpu_summary: name,
+        whether CUDA can use it and why not).
         """
         conn = None
         cursor = None
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
-            rows = [_jsonable(r) for r in (_disk_health_rows(cursor, server_name) if detail == "disk-health"
-                                           else _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name))]
+            if detail == "gpus":
+                inventory = _with_inventory(cursor, [{"server_name": server_name}])[0]
+                rows = [dict(g, summary=gpu_summary(g, inventory)) for g in inventory["gpus"]]
+            else:
+                rows = [_jsonable(r) for r in (_disk_health_rows(cursor, server_name) if detail == "disk-health"
+                                               else _latest_detail_rows(cursor, DETAIL_TABLES[detail], server_name))]
             return jsonify({
                 "success": True,
                 "data": rows,
@@ -971,12 +1002,13 @@ def create_app(config_class=Config):
                     "collected_at": metrics["timestamp"].isoformat(),
                     "capacity": build_capacity(metrics),
                     "hardware": hardware_profile(metrics),
+                    "gpus": [dict(g, summary=gpu_summary(g, metrics)) for g in metrics["gpus"]],
                     "mounts": mounts,
                     # Collectors older than the session/mount checks write neither
                     "detail_collected": bool(mounts or sessions),
                     "sessions": session_data,
                     "top_users": [_jsonable(u) for u in top_accounts(users)],
-                    "metrics": _jsonable(metrics),
+                    "metrics": _jsonable({k: v for k, v in metrics.items() if k != "gpus"}),
                 },
             })
         except Exception as e:

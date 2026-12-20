@@ -48,6 +48,26 @@ SSD_TEMP_WARNING, SSD_TEMP_CRITICAL = 70, 80
 # Counters whose growth over the comparison window (7 days) is a warning
 SMART_GROWTH_COUNTERS = {"reallocated": "reallocated sectors", "pending": "unreadable sectors",
                          "media_errors": "media errors", "crc_errors": "link (CRC) errors"}
+# An OOM kill this recent is still worth telling the job's owner about
+OOM_RECENT_HOURS = 24
+# Swap traffic (pages in + out per second, averaged since the previous run) that slows
+# every job: 256 pages of 4 KiB = 1 MiB/s sustained for a quarter of an hour
+SWAP_THRASH_PAGES_PER_SEC = 256
+PAGE_BYTES = 4096
+# Share of the system-wide open-file limit in use
+FILE_HANDLES_WARNING, FILE_HANDLES_CRITICAL = 80, 95
+# NFS: average wait per call (execute time) worth reporting, and retransmitted calls
+NFS_SLOW_DATA_MS = 100      # READ / WRITE
+NFS_SLOW_META_MS = 50       # GETATTR (every ls, stat and make dependency check)
+NFS_RETRANS_RATIO = 0.01
+NFS_RETRANS_MIN = 10
+# A link that negotiated below this is usually a bad cable or switch port
+LINK_SPEED_EXPECTED_MBPS = 1000
+# GPU core temperature, degrees C: NVIDIA GPUs slow themselves down in the high 80s
+GPU_TEMP_WARNING, GPU_TEMP_CRITICAL = 85, 90
+# GPU memory held while the GPU does nothing: blocks other users' jobs
+GPU_IDLE_UTIL = 5
+GPU_HELD_MEMORY = 50
 
 _SIZE_UNITS = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1, "T": 1024, "P": 1024 * 1024}
 
@@ -100,6 +120,8 @@ def build_attention_items(
     fs_errors_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     temperatures_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     disk_health_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    nfs_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    gpus_by_server: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Produce a ranked list of issues, each with a concrete next step.
@@ -109,7 +131,8 @@ def build_attention_items(
     users_by_server server -> top_users rows
     thresholds      PERFORMANCE_THRESHOLDS from flask_config
     *_by_server     latest per-mount / per-device / per-interface / hardware rows (optional);
-                    with mounts, fill levels are judged per mount, not on the total
+                    with mounts, fill levels are judged per mount, not on the total;
+                    gpus_by_server rows carry their compute `processes`
     """
     items: List[Dict[str, Any]] = []
 
@@ -125,6 +148,7 @@ def build_attention_items(
         })
 
     shared_mounts: Dict[str, Dict[str, Any]] = {}
+    nfs_exports: Dict[str, Dict[str, Any]] = {}
 
     for s in servers:
         name = s["server_name"]
@@ -152,13 +176,27 @@ def build_attention_items(
                 uptime_seconds=_num(uptime))
 
         skew = s.get("clock_skew_seconds")
+        sync_problem = _time_sync_problem(s)
         if skew is not None and abs(_num(skew)) >= CLOCK_SKEW_WARNING:
             add("warning", "time", name,
                 f"{name} clock is {abs(_num(skew)):.0f} s {'ahead' if _num(skew) > 0 else 'behind'}",
-                "Build tools, license checkouts and NFS file times assume clocks agree.",
+                "Build tools, license checkouts and NFS file times assume clocks agree."
+                + (f" {sync_problem[1]}" if sync_problem else ""),
+                sync_problem[2] if sync_problem else
                 "Check time sync: chronyc tracking (RHEL 7+) or ntpq -p (RHEL 6), and that "
                 "chronyd / ntpd is running and enabled.",
                 clock_skew_seconds=_num(skew))
+        elif sync_problem:
+            add("warning", "time", name, f"{name} {sync_problem[0]}", sync_problem[1], sync_problem[2],
+                time_sync=s.get("time_sync"))
+
+        if s.get("reboot_required"):
+            add("info", "updates", name, f"{name} needs a reboot to finish updates",
+                f"{(s.get('reboot_reason') or 'Updated system packages').capitalize()}; the running system "
+                "still uses the old versions until it restarts.",
+                "Schedule a reboot in a maintenance window and tell the users first: running jobs and "
+                "VNC sessions end.",
+                reason=s.get("reboot_reason"))
 
         # Disk: current fill level, and a fill-date forecast from the 14-day trend.
         disk = _num(s.get("disk_percentage"))
@@ -267,6 +305,17 @@ def build_attention_items(
                     f"{errors:.0f} receive/transmit errors since the previous collection.",
                     "Check the cable, switch port and NIC (ethtool -S) for faults.",
                     interface=nic["interface"], errors=errors)
+            _link_items(add, name, nic)
+
+        for mount in (nfs_by_server or {}).get(name, []):
+            entry = nfs_exports.setdefault(mount.get("source") or mount["mount_point"],
+                                           {"mount_point": mount["mount_point"], "servers": [], "slow": {},
+                                            "timeouts": {}, "retrans": {}})
+            entry["servers"].append(name)
+            _nfs_findings(entry, name, mount)
+
+        _memory_event_items(add, name, s, now)
+        _gpu_items(add, name, s, (gpus_by_server or {}).get(name, []))
 
         _hardware_items(add, name, s,
                         (raid_by_server or {}).get(name, []),
@@ -286,13 +335,30 @@ def build_attention_items(
                 else "Check which processes hold the most memory (ps --sort=-rss).",
                 ram_percentage=ram)
 
-        # Swap in active use usually means memory is oversubscribed
+        # Swap traffic is what slows jobs; a full swap area with no traffic holds idle pages
         swap = _num(s.get("swap_percentage"))
-        if swap >= 50:
-            add("warning", "swap", name, f"{name} swap is {swap:.0f}% used",
-                "Heavy swapping slows every job on the machine.",
-                "Find the process driving memory pressure and move it to a larger host.",
-                swap_percentage=swap)
+        swap_in, swap_out = s.get("swap_in_pps"), s.get("swap_out_pps")
+        swap_rate = _num(swap_in) + _num(swap_out) if swap_in is not None and swap_out is not None else None
+        if swap_rate is not None and swap_rate >= SWAP_THRASH_PAGES_PER_SEC:
+            add("warning", "swap", name, f"{name} is swapping heavily",
+                f"{swap_rate * PAGE_BYTES / 1024 ** 2:.1f} MiB/s moved to and from swap on average since the "
+                f"previous collection (swap {swap:.0f}% used); every job on the machine slows down.",
+                "Find the process driving memory pressure (ps --sort=-rss) and move it to a server with "
+                "more free memory.",
+                swap_percentage=swap, swap_pages_per_sec=round(swap_rate, 1))
+        elif swap >= 50:
+            if swap_rate is None:
+                add("warning", "swap", name, f"{name} swap is {swap:.0f}% used",
+                    "Heavy swapping slows every job on the machine.",
+                    "Find the process driving memory pressure and move it to a larger host.",
+                    swap_percentage=swap)
+            else:
+                add("info", "swap", name, f"{name} swap is {swap:.0f}% used but quiet",
+                    "Little is moving to or from swap, so these are idle pages pushed out earlier; "
+                    "jobs are not slowed by it.",
+                    "No action needed; a reboot or swapoff -a && swapon -a (as root, with enough free "
+                    "memory) empties it.",
+                    swap_percentage=swap)
 
         # CPU oversubscription: 5-minute load per logical CPU
         vcpus = _num(s.get("virtual_cpus"))
@@ -304,6 +370,9 @@ def build_attention_items(
                 f"Load {load:.1f} on {vcpus:.0f} logical CPUs ({ratio:.1f}× capacity); jobs are queueing.",
                 "Steer new jobs to a less busy server (see Where to run).",
                 load_per_cpu=round(ratio, 2))
+
+    for source, entry in nfs_exports.items():
+        _nfs_items(add, source, entry)
 
     # Each network export once, listing the servers that mount it
     for entry in shared_mounts.values():
@@ -555,6 +624,279 @@ def _disk_health_items(add, server: str, s: Dict[str, Any], disks: List[Dict[str
             action, device=d["device"], serial=d.get("serial"), problems=[f[2] for f in findings])
 
 
+def _time_sync_problem(s: Dict[str, Any]) -> Optional[tuple]:
+    """(title, detail, action) when time sync is off or not synchronised, else None."""
+    daemon = s.get("time_sync")
+    if daemon == "none":
+        return ("has no time synchronisation running",
+                "Neither chronyd nor ntpd answered, so the clock drifts freely.",
+                "Enable time sync: systemctl enable --now chronyd (RHEL 7+), or chkconfig ntpd on && "
+                "service ntpd start (RHEL 6).")
+    if daemon and s.get("time_synced") is False:
+        tool = "chronyc sources -v" if daemon == "chrony" else "ntpq -pn"
+        return ("clock is not synchronised",
+                f"{'chronyd' if daemon == 'chrony' else 'ntpd'} is running but has no usable time server.",
+                f"Check the configured servers are reachable ({tool}); UDP port 123 must be open to them.")
+    return None
+
+
+def _memory_event_items(add, server: str, s: Dict[str, Any], now: datetime) -> None:
+    """OOM kills, and file handles running out."""
+    last = s.get("oom_last_at")
+    new_kills = s.get("oom_kills_delta")
+    hours = (now - last).total_seconds() / 3600 if isinstance(last, datetime) else None
+    if hours is not None and -1 <= hours <= OOM_RECENT_HOURS:
+        who = s.get("oom_last_user")
+        victim = (s.get("oom_last_process") or "a process") + (f" ({who})" if who else "")
+        ago = "less than an hour ago" if hours < 1 else f"{hours:.0f} h ago"
+        more = f" {_num(new_kills):.0f} processes were killed since the previous collection." if _num(new_kills) > 1 else ""
+        add("warning", "memory", server, f"{server} ran out of memory and killed {victim}",
+            f"The kernel ended {victim} {ago} to free memory; whatever it was computing is lost.{more}",
+            (f"Tell {who} the job needs more memory than was free: " if who else "Find the job's owner: ")
+            + "restart it on a server with more free memory (Fleet), or limit its memory. "
+            "Details: dmesg -T | grep -i -B5 'killed process'.",
+            process=s.get("oom_last_process"), user=who, hours_ago=round(hours, 1))
+    elif _num(new_kills) > 0:
+        add("warning", "memory", server,
+            f"{server} killed {_num(new_kills):.0f} process{'es' if _num(new_kills) > 1 else ''} for lack of memory",
+            "The kernel's out-of-memory killer ended them since the previous collection; their work is lost.",
+            "Find them in the kernel log (dmesg -T | grep -i 'killed process') and tell their owners.",
+            oom_kills=_num(new_kills))
+
+    used, limit = s.get("file_handles_used"), s.get("file_handles_max")
+    if used is not None and limit:
+        pct = _num(used) / _num(limit) * 100
+        if pct >= FILE_HANDLES_WARNING:
+            add("critical" if pct >= FILE_HANDLES_CRITICAL else "warning", "processes", server,
+                f"{server} is running out of open files",
+                f"{_num(used):,.0f} of {_num(limit):,.0f} system-wide file handles in use ({pct:.0f}%); "
+                "programs fail with 'Too many open files' when it runs out.",
+                "Find the process holding the most (ls /proc/*/fd | wc -l per PID, or lsof | awk "
+                "'{print $2}' | sort | uniq -c | sort -n | tail) and raise fs.file-max if the load is legitimate.",
+                file_handles_percent=round(pct, 1))
+
+
+def _link_items(add, server: str, nic: Dict[str, Any]) -> None:
+    """Bond members down, link flaps, slow or half-duplex links."""
+    iface = nic["interface"]
+    up = nic.get("operstate") == "up"
+    master = nic.get("master")
+    if master and (not up or (nic.get("mii_status") or "up") != "up"):
+        add("warning", "network", server, f"{server} {master} member {iface} is down",
+            f"{iface} in {master} has no link, so the bond runs without redundancy.",
+            f"Check the cable and switch port of {iface}; cat /proc/net/bonding/{master} shows the member state.",
+            interface=iface, master=master)
+        return
+    failures = nic.get("link_failures_delta")
+    flaps = nic.get("carrier_changes_delta")
+    if _num(failures) > 0 or (up and _num(flaps) >= 2):
+        count = int(_num(failures)) if _num(failures) > 0 else int(_num(flaps) // 2)
+        add("warning", "network", server, f"{server} {iface} link is dropping",
+            f"The link went down and came back {count} time{'s' if count != 1 else ''} since the previous "
+            "collection; connections and NFS stall each time.",
+            "Reseat or replace the cable and check the switch port's error log (ethtool -S for NIC counters).",
+            interface=iface, link_drops=count)
+    if not up:
+        return
+    speed = nic.get("speed_mbps")
+    if speed and _num(speed) < LINK_SPEED_EXPECTED_MBPS:
+        add("warning", "network", server, f"{server} {iface} is linked at {_num(speed):.0f} Mb/s",
+            f"The link negotiated {_num(speed):.0f} Mb/s instead of 1 Gb/s or more, so copies and NFS are "
+            "at least ten times slower.",
+            "Usually a damaged cable or a pair not connected: replace the cable (Cat 5e or better) and check "
+            "the switch port; ethtool " + iface + " shows what was negotiated.",
+            interface=iface, speed_mbps=_num(speed))
+    elif nic.get("duplex") == "half":
+        add("warning", "network", server, f"{server} {iface} runs at half duplex",
+            "Half duplex causes collisions and slow transfers on modern switches.",
+            "Set both ends to auto-negotiation (ethtool -s " + iface + " autoneg on) and check the switch port.",
+            interface=iface, duplex="half")
+
+
+def _nfs_findings(entry: Dict[str, Any], server: str, m: Dict[str, Any]) -> None:
+    """Record one server's view of an NFS export: slow calls, retransmits, timeouts."""
+    slow = [f"{label} {_num(m[key]):.0f} ms" for key, label, limit in (
+        ("read_ms", "reads", NFS_SLOW_DATA_MS), ("write_ms", "writes", NFS_SLOW_DATA_MS),
+        ("getattr_ms", "file lookups", NFS_SLOW_META_MS)) if m.get(key) is not None and _num(m[key]) >= limit]
+    if slow:
+        entry["slow"][server] = slow
+    if _num(m.get("timeouts_delta")) > 0:
+        entry["timeouts"][server] = int(_num(m["timeouts_delta"]))
+    retrans, ops = _num(m.get("retrans_delta")), _num(m.get("ops_delta"))
+    if retrans >= NFS_RETRANS_MIN and ops and retrans / ops >= NFS_RETRANS_RATIO:
+        entry["retrans"][server] = (int(retrans), retrans / ops * 100)
+
+
+def _nfs_items(add, source: str, e: Dict[str, Any]) -> None:
+    """One item per problem per NFS export, naming the servers that see it: on every
+    server that mounts it the NFS server is the suspect, on some only their client side."""
+    servers = sorted(set(e["servers"]))
+    mount = e["mount_point"]
+
+    def where(affected):
+        affected = sorted(affected)
+        if len(servers) > 1 and affected == servers:
+            return affected[0], f"on every server that mounts it ({', '.join(affected)})", True
+        return affected[0], f"on {', '.join(affected)}" + (
+            f" (fine on {', '.join(s for s in servers if s not in affected)})" if len(servers) > 1 else ""), False
+
+    if e["timeouts"]:
+        first, text, everywhere = where(e["timeouts"])
+        total = sum(e["timeouts"].values())
+        add("warning", "nfs", first, f"NFS {mount} stopped answering",
+            f"{source} did not answer {total} time{'s' if total != 1 else ''} for long enough to time out {text}, "
+            "since the previous collection; programs touching it froze meanwhile.",
+            "Check the NFS server's load and the network path to it." if everywhere else
+            "Check the network between these servers and the NFS server (dmesg | grep -i nfs).",
+            mount_point=mount, timeouts=e["timeouts"])
+    if e["slow"]:
+        first, text, everywhere = where(e["slow"])
+        detail = "; ".join(f"{srv}: {', '.join(v)}" for srv, v in sorted(e["slow"].items()))
+        add("warning", "nfs", first, f"NFS {mount} is slow",
+            f"Average wait per call {text}: {detail}. Builds, simulations and ls on it crawl.",
+            "Ask the storage administrator to check the NFS server's disks and load." if everywhere else
+            "Look for heavy NFS users on the slow servers (the Disks and Users tabs), or a congested "
+            "network path; nfsiostat 5 shows it live.",
+            mount_point=mount, servers=sorted(e["slow"]))
+    if e["retrans"]:
+        first, text, _ = where(e["retrans"])
+        detail = ", ".join(f"{srv} {n} ({pct:.1f}%)" for srv, (n, pct) in sorted(e["retrans"].items()))
+        add("warning", "nfs", first, f"NFS {mount} calls are being resent",
+            f"Calls to {source} needed retransmitting {text}: {detail}. Replies are lost or late.",
+            "Check for packet loss on the path to the NFS server (network errors, a busy switch port).",
+            mount_point=mount, retransmits=e["retrans"])
+
+
+VENDOR_NAMES = {"10de": "NVIDIA", "1002": "AMD", "8086": "Intel", "1a03": "ASPEED", "102b": "Matrox"}
+# Newest CUDA each legacy driver branch supports, for drivers older than 410 whose
+# nvidia-smi does not print it (CUDA toolkit release notes, table 3)
+CUDA_BY_DRIVER = [(410, "10.0"), (396, "9.2"), (390, "9.1"), (384, "9.0"), (375, "8.0"),
+                  (367, "8.0"), (352, "7.5"), (346, "7.0"), (340, "6.5")]
+
+
+def gpu_display_name(g: Dict[str, Any]) -> tuple:
+    """(full name, short name): 'Oland GL [FirePro W2100]' -> ('AMD FirePro W2100',
+    'FirePro W2100'); 'Quadro P2000' -> ('NVIDIA Quadro P2000', 'Quadro P2000')."""
+    vendor = VENDOR_NAMES.get((g.get("vendor_id") or "").lower(), "")
+    name = (g.get("name") or "").strip()
+    bracket = re.search(r"\[([^\]]+)\]", name)
+    if bracket:
+        name = bracket.group(1)
+    if not name:
+        return (f"{vendor or 'Unknown'} GPU (device {g.get('device_id') or '?'})", f"{vendor or ''} GPU".strip())
+    short = re.sub(rf"^{vendor}\s+", "", name, flags=re.IGNORECASE) if vendor else name
+    return (f"{vendor} {short}".strip(), short)
+
+
+def _cuda_for_driver(version: Optional[str]) -> Optional[str]:
+    try:
+        branch = int(str(version).split(".")[0])
+    except (TypeError, ValueError):
+        return None
+    return next((cuda for minimum, cuda in CUDA_BY_DRIVER if branch >= minimum), None)
+
+
+def gpu_summary(g: Dict[str, Any], s: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """What one GPU is and whether CUDA jobs can use it, ready to display.
+
+    status: cuda (NVIDIA on the nvidia driver, figures available), cuda_unmonitored
+    (nvidia driver but no nvidia-smi), not_responding (nvidia-smi failed: lost GPU),
+    no_driver / nouveau / other_driver (an NVIDIA card CUDA cannot reach), display
+    (AMD, Intel or other graphics: no CUDA)."""
+    s = s or {}
+    vendor_id = (g.get("vendor_id") or "").lower()
+    driver = g.get("driver")
+    name, short = gpu_display_name(g)
+    cuda_version = s.get("gpu_cuda_version") or _cuda_for_driver(s.get("gpu_driver_version"))
+    nvidia = vendor_id == "10de"
+    if nvidia and driver == "nvidia":
+        state = g.get("smi_state")
+        status = {"ok": "cuda", "missing": "cuda_unmonitored"}.get(state, "not_responding")
+        cap = g.get("compute_cap")
+        if status == "not_responding":
+            verdict = "Not responding: nvidia-smi cannot read it"
+        else:
+            verdict = " · ".join(x for x in (f"CUDA {cuda_version}" if cuda_version else "CUDA",
+                                             f"compute {cap}" if cap else None,
+                                             None if status == "cuda" else "no nvidia-smi") if x)
+    elif nvidia:
+        status = {None: "no_driver", "": "no_driver", "nouveau": "nouveau"}.get(driver, "other_driver")
+        verdict = {"no_driver": "No CUDA: NVIDIA driver not installed",
+                   "nouveau": "No CUDA: runs on the open-source nouveau driver"}.get(
+                       status, f"No CUDA: assigned to the {driver} driver")
+    else:
+        status = "display"
+        kind = "Integrated graphics" if vendor_id == "8086" else "Graphics only"
+        verdict = f"{kind} · no CUDA" + (f" ({driver} driver)" if driver else "")
+    total = g.get("memory_total_mb")
+    used = g.get("memory_used_mb")
+    return {
+        "slot": g.get("slot"),
+        "vendor": VENDOR_NAMES.get(vendor_id),
+        "name": name,
+        "short_name": short,
+        "driver": driver,
+        "status": status,
+        "cuda": status in ("cuda", "cuda_unmonitored"),
+        "verdict": verdict,
+        "cuda_version": cuda_version if nvidia and driver == "nvidia" else None,
+        "compute_cap": g.get("compute_cap"),
+        "memory_total_gb": round(_num(total) / 1024, 1) if total else None,
+        "memory_free_gb": round((_num(total) - _num(used)) / 1024, 1) if total and used is not None else None,
+        "util_percent": g.get("util_percent"),
+        "temperature_c": g.get("temperature_c"),
+    }
+
+
+def _gpu_items(add, server: str, s: Dict[str, Any], gpus: List[Dict[str, Any]]) -> None:
+    """Lost GPUs, NVIDIA cards CUDA cannot use, heat, memory errors and memory held by idle jobs."""
+    for g in gpus:
+        info = gpu_summary(g, s)
+        name = info["name"]
+        if info["status"] == "not_responding":
+            add("critical", "gpu", server, f"{server} GPU {name} is not responding",
+                f"The NVIDIA driver is loaded but nvidia-smi cannot read the GPU at {g.get('slot')}; "
+                "CUDA jobs on it fail or hang.",
+                "Look for Xid or 'fallen off the bus' messages (dmesg | grep -i -E 'xid|nvrm'). A lost GPU "
+                "needs a reboot; if it keeps happening, reseat it and check its power cables.",
+                slot=g.get("slot"))
+            continue
+        if info["status"] in ("no_driver", "nouveau", "other_driver"):
+            add("info", "gpu", server, f"{server} has an NVIDIA GPU that CUDA cannot use",
+                f"{name}: {info['verdict'][len('No CUDA: '):] if info['verdict'].startswith('No CUDA: ') else info['verdict']}. "
+                "GPU jobs cannot run on this server until the NVIDIA driver drives it.",
+                "Install the NVIDIA driver for this card (dnf install nvidia-driver from NVIDIA's CUDA "
+                "repository, or the .run installer for older cards), then check it with nvidia-smi.",
+                slot=g.get("slot"), driver=g.get("driver"))
+            continue
+        temp = g.get("temperature_c")
+        if temp is not None and _num(temp) >= GPU_TEMP_WARNING:
+            add("critical" if _num(temp) >= GPU_TEMP_CRITICAL else "warning", "gpu", server,
+                f"{server} GPU {name} is at {_num(temp):.0f} °C",
+                "The GPU slows itself down near this temperature, so jobs on it run slower.",
+                "Check the GPU fans and the case airflow; clean dust filters.",
+                slot=g.get("slot"), temperature_c=_num(temp))
+        if _num(g.get("ecc_uncorrected")) > 0:
+            add("critical", "gpu", server, f"{server} GPU {name} has uncorrectable memory errors",
+                f"{_num(g['ecc_uncorrected']):.0f} uncorrectable ECC errors since the driver loaded; jobs "
+                "may have crashed or computed wrong results.",
+                "Drain the GPU, reset it (nvidia-smi -r -i <index>) or reboot; replace it if errors return.",
+                slot=g.get("slot"))
+        total, used = g.get("memory_total_mb"), g.get("memory_used_mb")
+        procs = g.get("processes") or []
+        if (total and used is not None and procs and g.get("util_percent") is not None
+                and _num(g["util_percent"]) <= GPU_IDLE_UTIL and _num(used) / _num(total) * 100 >= GPU_HELD_MEMORY):
+            holders = {}
+            for p in procs:
+                holders[p.get("username") or "unknown"] = holders.get(p.get("username") or "unknown", 0) + _num(p.get("used_memory_mb"))
+            who = ", ".join(f"{u} ({mb / 1024:.1f} GB)" for u, mb in sorted(holders.items(), key=lambda x: -x[1]))
+            add("info", "gpu", server, f"{server} GPU {name} memory is held by idle jobs",
+                f"{who} hold{'s' if len(holders) == 1 else ''} {_num(used) / _num(total) * 100:.0f}% of its memory "
+                f"while it is {_num(g['util_percent']):.0f}% busy; other GPU jobs may not fit.",
+                "Ask them to end idle GPU sessions (notebook kernels, paused or debugged runs) that keep memory.",
+                slot=g.get("slot"), holders=sorted(holders))
+
+
 def _mount_action(mount: str, users: List[Dict[str, Any]], shared: bool) -> str:
     if shared:
         return "Ask the storage administrator to extend the export, or archive old project data."
@@ -605,6 +947,8 @@ def hardware_profile(s: Dict[str, Any]) -> Dict[str, Any]:
     """CPU, memory and software facts from server_inventory, ready to display."""
     isa = int(s["isa_level"]) if s.get("isa_level") else None
     l3 = s.get("l3_cache_kb")
+    gpus = sorted((gpu_summary(g, s) for g in s.get("gpus") or []),
+                  key=lambda g: (not g["cuda"], g["vendor"] != "NVIDIA", g["slot"] or ""))
     return {
         "cpu_model": short_cpu_model(s.get("cpu_model")),
         "cpu_model_full": s.get("cpu_model"),
@@ -628,6 +972,10 @@ def hardware_profile(s: Dict[str, Any]) -> Dict[str, Any]:
         "nofile_soft": s.get("nofile_soft"),
         "nofile_hard": s.get("nofile_hard"),
         "nproc_soft": s.get("nproc_soft"),
+        # Every display / compute device (gpu_summary), NVIDIA compute GPUs first
+        "gpus": gpus,
+        "cuda_gpus": sum(1 for g in gpus if g["cuda"]),
+        "gpu_driver_version": s.get("gpu_driver_version"),
     }
 
 
@@ -642,6 +990,9 @@ def _unmet(hw: Dict[str, Any], free_ram: Optional[float], req: Dict[str, Any]) -
             unmet.append(f"{hw['isa_name']}, needs {ISA_NAMES[need_isa]}")
     if req.get("ecc") and hw["ecc"] != "yes":
         unmet.append("no ECC memory" if hw["ecc"] == "no" else "ECC unknown")
+    if req.get("gpu") and not hw.get("cuda_gpus"):
+        nvidia = [g for g in hw.get("gpus", []) if g["vendor"] == "NVIDIA"]
+        unmet.append("NVIDIA GPU without a working driver" if nvidia else "no CUDA GPU")
     need_ram = req.get("min_free_ram_gb")
     if need_ram and (free_ram is None or free_ram < need_ram):
         unmet.append(f"{free_ram or 0:.0f} GB free, needs {need_ram:g} GB")
@@ -662,7 +1013,7 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime,
     clocks are missing with older cpufreq drivers); a server without it gets the average.
 
     requirements (all optional): min_isa_level (1-4), ecc (True = ECC memory
-    required), min_free_ram_gb. Servers that miss one are listed after those that
+    required), gpu (True = an NVIDIA GPU CUDA can use), min_free_ram_gb. Servers that miss one are listed after those that
     meet them, with the reasons in `unmet`, and never get a score or a star.
     """
     req = requirements or {}
@@ -693,6 +1044,8 @@ def rank_placement(servers: List[Dict[str, Any]], now: datetime,
             "sessions": int(_num(s.get("logged_users"))),
             "disk_percentage": int(_num(s.get("disk_percentage"))),
             "clock_ghz": hw["cpu_base_ghz"] or hw["cpu_max_ghz"],
+            "gpu_free_gb": (round(sum(g["memory_free_gb"] or 0 for g in hw["gpus"] if g["cuda"]), 1)
+                            if hw["cuda_gpus"] else None),
             "hardware": hw,
         })
 
